@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Schema;
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::session::ArraySessionExt;
 use vortex_buffer::Alignment;
@@ -33,6 +34,7 @@ use crate::EOF_SIZE;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::VortexFile;
 use crate::footer::Footer;
+use crate::footer::ProvidedSchema;
 use crate::segments::BufferSegmentSource;
 use crate::segments::FileSegmentSource;
 use crate::segments::InitialReadSegmentCache;
@@ -62,8 +64,8 @@ pub struct VortexOpenOptions {
     initial_read_size: usize,
     /// An optional, externally provided, file size.
     file_size: Option<u64>,
-    /// An optional, externally provided, DType.
-    dtype: Option<DType>,
+    /// An optional, externally provided, DType or Schema.
+    provided_schema: Option<ProvidedSchema>,
     /// An optional, externally provided, file layout.
     footer: Option<Footer>,
     /// Whether to include user-defined metadata segments when opening the file.
@@ -87,7 +89,7 @@ pub trait OpenOptionsSessionExt:
             segment_cache: None,
             initial_read_size: INITIAL_READ_SIZE,
             file_size: None,
-            dtype: None,
+            provided_schema: None,
             footer: None,
             include_metadata: false,
             metrics_registry: None,
@@ -170,7 +172,18 @@ impl VortexOpenOptions {
     ///
     /// For Vortex files that do not contain a `DType`, this is required.
     pub fn with_dtype(mut self, dtype: DType) -> Self {
-        self.dtype = Some(dtype);
+        self.provided_schema = Some(ProvidedSchema::DType(dtype));
+        self
+    }
+
+    /// Configure a known [`Schema`], implying its [`DType`].
+    ///
+    /// Both embedded `DType` and `Postscript.schema` segments are skipped without comparing them
+    /// against `schema`. By contrast, [`Self::with_dtype`] skips only the embedded `DType` and
+    /// still reads any embedded `Postscript.schema`. If [`Self::with_footer`] was also called,
+    /// the provided footer takes precedence.
+    pub fn with_schema(mut self, schema: Schema) -> Self {
+        self.provided_schema = Some(ProvidedSchema::Schema(schema));
         self
     }
 
@@ -179,7 +192,6 @@ impl VortexOpenOptions {
     /// If this is provided, then the Vortex file can be opened without performing any I/O.
     /// Once open, the [`Footer`] can be accessed via [`crate::VortexFile::footer`].
     pub fn with_footer(mut self, footer: Footer) -> Self {
-        self.dtype = Some(footer.layout().dtype().clone());
         self.footer = Some(footer);
         self
     }
@@ -381,9 +393,13 @@ impl VortexOpenOptions {
             .try_into_host()?
             .await?;
 
-        let mut deserializer = Footer::deserializer(initial_read, self.session.clone())
-            .with_size(file_size)
-            .with_some_dtype(self.dtype.clone());
+        let mut deserializer =
+            Footer::deserializer(initial_read, self.session.clone()).with_size(file_size);
+        deserializer = match &self.provided_schema {
+            Some(ProvidedSchema::Schema(schema)) => deserializer.with_schema(schema.clone()),
+            Some(ProvidedSchema::DType(dtype)) => deserializer.with_dtype(dtype.clone()),
+            None => deserializer,
+        };
 
         let footer = loop {
             match deserializer.deserialize()? {

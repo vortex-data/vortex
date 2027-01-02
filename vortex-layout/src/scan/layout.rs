@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -20,6 +21,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::Schema;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::Precision;
 use vortex_array::stats::StatsSet;
@@ -28,6 +30,7 @@ use vortex_array::stream::ArrayStreamExt;
 use vortex_array::stream::SendableArrayStream;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
 use vortex_mask::Mask;
@@ -143,6 +146,7 @@ impl PartitionCursor {
 /// `row_range` and the file's row count).
 pub struct LayoutReaderDataSource {
     reader: LayoutReaderRef,
+    schema: Schema,
     session: VortexSession,
     split_max_row_count: u64,
     metrics: Option<ScanMetrics>,
@@ -156,12 +160,31 @@ impl LayoutReaderDataSource {
     /// I/O pipeline and `SplitBy::Layout` chunking to operate without per-split overhead from
     /// redundant expression resolution and layout tree traversal.
     pub fn new(reader: LayoutReaderRef, session: VortexSession) -> Self {
+        let schema = Schema::from_dtype(reader.dtype().clone());
         Self {
             reader,
+            schema,
             session,
             split_max_row_count: u64::MAX,
             metrics: None,
         }
+    }
+
+    /// Attaches a logical [`Schema`] carrying generic per-node metadata for this source.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `schema.dtype()` does not match the reader dtype.
+    pub fn with_schema(mut self, schema: Schema) -> VortexResult<Self> {
+        vortex_ensure!(
+            schema.dtype() == self.reader.dtype(),
+            "schema dtype must match reader dtype {}, got {}",
+            self.reader.dtype(),
+            schema.dtype()
+        );
+        self.schema = schema;
+
+        Ok(self)
     }
 
     /// Sets the maximum number of rows per Scan API split.
@@ -191,6 +214,10 @@ impl LayoutReaderDataSource {
 impl DataSource for LayoutReaderDataSource {
     fn dtype(&self) -> &DType {
         self.reader.dtype()
+    }
+
+    fn schema(&self) -> Cow<'_, Schema> {
+        Cow::Borrowed(&self.schema)
     }
 
     fn row_count(&self) -> Precision<u64> {

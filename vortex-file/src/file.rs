@@ -14,6 +14,7 @@ use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
+use vortex_array::dtype::Schema;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -150,6 +151,12 @@ impl VortexFile {
         self.footer.dtype()
     }
 
+    /// Returns the logical [`Schema`] of the file's contents, including generic per-node metadata
+    /// when present.
+    pub fn schema(&self) -> &Schema {
+        self.footer.schema()
+    }
+
     /// Returns the file's statistics, if available.
     ///
     /// Statistics can be used for query optimization and data exploration.
@@ -258,9 +265,11 @@ impl VortexFile {
     /// available through the source statistics methods without reading payloads.
     pub fn data_source(&self) -> VortexResult<DataSourceRef> {
         let reader = self.layout_reader()?;
+        let source = LayoutReaderDataSource::new(reader, self.session.clone())
+            .with_schema(self.schema().clone())?;
 
         Ok(Arc::new(FileDataSource::new(
-            LayoutReaderDataSource::new(reader, self.session.clone()),
+            source,
             self.file_stats().cloned(),
         )))
     }

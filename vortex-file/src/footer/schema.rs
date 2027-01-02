@@ -486,15 +486,43 @@ fn child_dtype(dtype: &DType, index: u32) -> VortexResult<DType> {
 mod tests {
     use std::sync::Arc;
 
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::dtype::MapDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::Schema;
+    use vortex_array::dtype::UnionVariants;
+    use vortex_array::dtype::extension::ExtId;
+    use vortex_array::dtype::extension::ForeignExtDType;
+    use vortex_array::flatbuffers::FlatBuffer;
+    use vortex_array::flatbuffers::ReadFlatBuffer;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
+    use vortex_buffer::Alignment;
     use vortex_layout::layouts::flat::FlatLayout;
+    use vortex_layout::scan::layout::LayoutReaderDataSource;
+    use vortex_layout::scan::multi::MultiLayoutDataSource;
     use vortex_layout::segments::SegmentId;
+    use vortex_layout::segments::TestSegments;
+    use vortex_scan::DataSource;
+    use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
     use super::*;
+    use crate::OpenOptionsSessionExt;
+    use crate::WriteOptionsSessionExt;
+    use crate::footer::postscript::Postscript;
+    use crate::footer::postscript::PostscriptSegment;
+
+    fn test_session() -> VortexSession {
+        let session = VortexSession::empty()
+            .with::<vortex_layout::session::LayoutSession>()
+            .with::<vortex_io::session::RuntimeSession>();
+        crate::register_default_encodings(&session);
+        crate::enable_all_registered_array_encodings(&session);
+        vortex_functions::initialize(&session);
+        session
+    }
 
     fn i32_dt() -> DType {
         DType::Primitive(PType::I32, Nullability::NonNullable)
@@ -510,6 +538,59 @@ mod tests {
     fn assert_err<T>(result: VortexResult<T>, needle: &str) {
         let err = result.err().expect("expected error");
         assert!(err.to_string().contains(needle), "{err}");
+    }
+
+    async fn write_sample(sess: &VortexSession, sch: Option<Schema>) -> VortexResult<Vec<u8>> {
+        let col = vortex_buffer::buffer![1i32, 2].into_array();
+        let arr = StructArray::from_fields(&[("a", col)])?.into_array();
+        let opts = sch.map_or_else(
+            || sess.write_options(),
+            |sc| sess.write_options().with_schema(sc),
+        );
+        let mut bytes = Vec::new();
+        opts.write(&mut bytes, arr.to_array_stream()).await?;
+
+        Ok(bytes)
+    }
+
+    fn ps_offset(bytes: &[u8]) -> usize {
+        let eof = bytes.len() - crate::EOF_SIZE;
+        let off = eof + crate::VERSION_BYTES;
+        eof - usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
+    }
+
+    fn read_postscript(bytes: &[u8]) -> VortexResult<Postscript> {
+        Postscript::read_flatbuffer_bytes(&bytes[ps_offset(bytes)..bytes.len() - crate::EOF_SIZE])
+    }
+
+    fn replace_schema_segment(raw: &[u8], seg: &[u8], a: Alignment) -> VortexResult<ByteBuffer> {
+        let mut ps = read_postscript(raw)?;
+        let mut out = vortex_buffer::ByteBufferMut::with_capacity(raw.len() + seg.len() + 64);
+        out.extend_from_slice(&raw[..ps_offset(raw)]);
+        let (offset, length, alignment) = (out.len() as u64, u32::try_from(seg.len())?, a);
+        out.extend_from_slice(seg);
+        ps.schema = Some(PostscriptSegment {
+            offset,
+            length,
+            alignment,
+        });
+        let ps_bytes = ps.write_flatbuffer_bytes()?;
+        out.extend_from_slice(&ps_bytes);
+        out.extend_from_slice(&crate::VERSION.to_le_bytes());
+        out.extend_from_slice(&u16::try_from(ps_bytes.len())?.to_le_bytes());
+        out.extend_from_slice(&crate::MAGIC_BYTES);
+
+        Ok(out.freeze())
+    }
+
+    fn open_patched_schema_err(
+        raw: &[u8],
+        seg: &[u8],
+        a: Alignment,
+    ) -> VortexResult<vortex_error::VortexError> {
+        let patched = replace_schema_segment(raw, seg, a)?;
+        let res = test_session().open_options().open_buffer(patched);
+        res.err().ok_or_else(|| vortex_err!("expected schema err"))
     }
 
     fn build_schema_meta_fb(keys: &[&str], ents: &[(u16, Option<&[u8]>)], kids: &[u32]) -> Vec<u8> {
@@ -737,6 +818,158 @@ mod tests {
                 .with_schema(Schema::from_dtype(DType::Bool(nn)))
                 .is_err()
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plain_file_omits_postscript_schema() -> VortexResult<()> {
+        let session = test_session();
+        let bytes = write_sample(&session, None).await?;
+        assert!(read_postscript(&bytes)?.schema.is_none());
+        let file = session.open_options().open_buffer(bytes)?;
+        assert!(file.schema().root_meta().is_none());
+        assert_eq!(file.schema().dtype(), file.dtype());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schema_meta_round_trips_nested_containers_extensions_and_options() -> VortexResult<()>
+    {
+        let (nn, nl) = (Nullability::NonNullable, Nullability::Nullable);
+        let map_dt = DType::Map(MapDType::try_new(i32_dt(), DType::Utf8(nl), false)?, nn);
+        let variants = UnionVariants::new(["int", "flag"].into(), vec![i32_dt(), DType::Bool(nn)])?;
+        #[expect(clippy::disallowed_methods, reason = "test fixture id")]
+        let ext_id = ExtId::new("test.composite");
+        let ext_in = DType::struct_([("inner", i32_dt())], nn);
+        let ext_dt = DType::Extension(ForeignExtDType::from_parts(ext_id, Vec::new(), ext_in)?);
+        let dtype = DType::struct_(
+            [
+                ("sparse", i32_dt()),
+                ("s", DType::struct_([("x", i32_dt())], nl)),
+                ("l", DType::List(Arc::new(i32_dt()), nn)),
+                ("fsl", DType::FixedSizeList(Arc::new(i32_dt()), 2, nn)),
+                ("m", map_dt),
+                ("u", DType::Union(variants, nn)),
+                ("ext", ext_dt),
+            ],
+            nn,
+        );
+        let child0 = |meta| FieldMeta::try_new_dense(HashMap::new(), vec![Some(meta)]);
+        let children01 =
+            |c0, c1| FieldMeta::try_new_dense(HashMap::new(), vec![Some(c0), Some(c1)]);
+        let mut bin_map = HashMap::new();
+        bin_map.insert(
+            "bin".to_owned(),
+            ByteBuffer::copy_from([0, 0xff, 0x80, 0xfe]),
+        );
+        let bin = FieldMeta::try_new_dense(bin_map, vec![Some(kv("k", b"x"))])?;
+        let mut root_entries = HashMap::new();
+        root_entries.insert("empty".to_owned(), ByteBuffer::empty());
+        root_entries.insert(String::new(), ByteBuffer::copy_from(b"empty-key"));
+        let root_meta = FieldMeta::try_new_sparse(
+            root_entries,
+            vec![
+                (1, bin),
+                (2, child0(kv("k", b"elem"))?),
+                (3, child0(kv("k", b"fsl"))?),
+                (4, children01(kv("k", b"key"), kv("k", b"val"))?),
+                (5, children01(kv("k", b"v0"), kv("k", b"v1"))?),
+                (6, child0(kv("k", b"ext"))?),
+            ],
+        )?;
+        let schema = Schema::try_new(dtype.clone(), Some(root_meta))?;
+
+        let session = test_session();
+        session.allow_unknown();
+        let empty = vortex_array::Canonical::empty(&dtype).into_array();
+        let (mut bytes, mut excl) = (Vec::new(), Vec::new());
+        let opts = session.write_options().disable_editions();
+        let opts = opts.with_schema(schema.clone());
+        opts.write(&mut bytes, empty.clone().to_array_stream())
+            .await?;
+        assert!(read_postscript(&bytes)?.schema.is_some());
+
+        let opened = session.open_options().open_buffer(bytes.clone())?;
+        assert_eq!(opened.schema(), &schema);
+        assert_eq!(opened.data_source()?.schema().as_ref(), &schema);
+        let with_dt = session.open_options().with_dtype(dtype.clone());
+        assert_eq!(with_dt.open_buffer(bytes.clone())?.schema(), &schema);
+        let alt = Schema::try_new(dtype, Some(kv("override", b"yes")))?;
+        let with_alt = session.open_options().with_schema(alt.clone());
+        assert_eq!(with_alt.open_buffer(bytes)?.schema(), &alt);
+
+        let opts = session.write_options().disable_editions().exclude_dtype();
+        let opts = opts.with_schema(schema.clone());
+        opts.write(&mut excl, empty.to_array_stream()).await?;
+        assert!(read_postscript(&excl)?.schema.is_none());
+        let with_s = session.open_options().with_schema(schema.clone());
+        assert_eq!(with_s.open_buffer(excl)?.schema(), &schema);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupt_or_mismatched_schema_segment_fails_file_open() -> VortexResult<()> {
+        let dt = DType::struct_([("a", i32_dt())], Nullability::NonNullable);
+        let root_meta = FieldMeta::try_new_dense(HashMap::new(), vec![Some(kv("k", b"v"))])?;
+        let schema = Schema::try_new(dt, Some(root_meta))?;
+        let bytes = write_sample(&test_session(), Some(schema)).await?;
+
+        open_patched_schema_err(&bytes, &[0xffu8; 8], Alignment::none())?;
+        let oob = build_schema_meta_fb(&[], &[], &[1]);
+        let err = open_patched_schema_err(&bytes, &oob, FlatBuffer::alignment())?;
+        assert!(err.to_string().contains("less than 1, got 1"), "{err}");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_and_data_source_schema_invariants() -> VortexResult<()> {
+        let (session, nn, mut bytes) = (test_session(), Nullability::NonNullable, Vec::new());
+        let col = vortex_buffer::buffer![1i32].into_array();
+        let arr = StructArray::from_fields(&[("a", col)])?.into_array();
+        let wrong = Schema::from_dtype(DType::struct_([("b", i32_dt())], nn));
+        let opts = session.write_options().with_schema(wrong);
+        let res = opts.write(&mut bytes, arr.clone().to_array_stream()).await;
+        assert_err(res, "must match stream dtype");
+        assert!(bytes.is_empty());
+
+        let too_many: HashMap<String, ByteBuffer> = (0..=MAX_SCHEMA_META_KEYS)
+            .map(|ix| (format!("k{ix}"), ByteBuffer::empty()))
+            .collect();
+        let big = Schema::try_new(arr.dtype().clone(), Some(FieldMeta::new(too_many)))?;
+        let opts = session.write_options().with_schema(big);
+        let res = opts.write(&mut bytes, arr.to_array_stream()).await;
+        assert_err(res, "at most 65536");
+        assert!(bytes.is_empty());
+
+        let ctx = ReadContext::new(Arc::from([]));
+        let layout = FlatLayout::new(1, i32_dt(), SegmentId::from(0), ctx).into_layout();
+        let segs = Arc::new(TestSegments::default());
+        let reader = layout.new_reader("root".into(), segs, &session, &Default::default())?;
+        let bad = Schema::from_dtype(DType::Bool(nn));
+        let ds = LayoutReaderDataSource::new(Arc::clone(&reader), session.clone());
+        assert!(ds.with_schema(bad.clone()).is_err());
+        let multi = MultiLayoutDataSource::new_with_first(reader, Vec::new(), Vec::new(), &session);
+        assert!(multi.with_schema(bad).is_err());
+
+        Ok(())
+    }
+
+    #[cfg(all(feature = "multi", feature = "object_store"))]
+    #[tokio::test]
+    async fn multi_file_data_source_preserves_schema() -> VortexResult<()> {
+        let (session, dir) = (test_session(), tempfile::tempdir()?);
+        let path = dir.path().join("part0.vortex");
+        let dt = DType::struct_([("a", i32_dt())], Nullability::NonNullable);
+        let schema = Schema::try_new(dt, Some(kv("source", b"multi")))?;
+        std::fs::write(&path, write_sample(&session, Some(schema.clone())).await?)?;
+
+        let glob = path.to_string_lossy().into_owned();
+        let src = crate::multi::MultiFileDataSource::new(session).with_glob(glob, None);
+        assert_eq!(src.build().await?.schema().as_ref(), &schema);
 
         Ok(())
     }

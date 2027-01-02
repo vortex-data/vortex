@@ -127,6 +127,9 @@ impl MultiFileDataSource {
     ///
     /// Discovers files via glob, opens the first file eagerly to determine the schema,
     /// and creates lazy factories for the remaining files.
+    ///
+    /// The returned data source adopts the first file's [`vortex_array::dtype::Schema`], including
+    /// its metadata, without checking whether subsequent files carry matching metadata.
     pub async fn build(self) -> VortexResult<MultiLayoutDataSource> {
         if self.glob_sources.is_empty() {
             vortex_bail!("MultiFileDataSource requires at least one glob pattern");
@@ -175,7 +178,7 @@ impl MultiFileDataSource {
         let file_count = all_files.len();
         debug!(file_count, glob = ?globs, "discovered files");
 
-        // Open first file eagerly for dtype.
+        // Open the first file eagerly for its dtype and schema.
         let (first_file_listing, first_fs) = &all_files[0];
         let open_fn = self.open_options_fn.as_ref();
         let first_file = open_file(first_fs, first_file_listing, &self.session, open_fn).await?;
@@ -200,7 +203,8 @@ impl MultiFileDataSource {
             factories,
             byte_sizes,
             &self.session,
-        );
+        )
+        .with_schema(first_file.schema().clone())?;
 
         debug!(file_count, dtype = %inner.dtype(), "built MultiFileDataSource");
 

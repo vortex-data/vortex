@@ -34,6 +34,7 @@ pub mod source;
 pub mod strict_sorted_buffer;
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
@@ -46,6 +47,7 @@ use selection::Selection;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::Schema;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::Precision;
@@ -104,6 +106,12 @@ pub type DataSourceRef = Arc<dyn DataSource>;
 pub trait DataSource: 'static + Send + Sync {
     /// Returns the dtype of the source.
     fn dtype(&self) -> &DType;
+
+    /// Returns the logical [`Schema`] of the source, including generic per-node metadata when
+    /// present.
+    fn schema(&self) -> Cow<'_, Schema> {
+        Cow::Owned(Schema::from_dtype(self.dtype().clone()))
+    }
 
     /// Returns an estimate of the row count of the un-filtered source.
     fn row_count(&self) -> Precision<u64> {

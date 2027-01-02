@@ -35,6 +35,7 @@ use vortex_array::arrays::Union;
 use vortex_array::arrays::Variant;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::Schema;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::iter::ArrayIteratorExt;
 use vortex_array::session::ArraySessionExt;
@@ -81,6 +82,7 @@ use crate::WriteStrategyBuilder;
 use crate::footer::FileStatistics;
 use crate::footer::MAX_METADATA_KEY_BYTES;
 use crate::footer::MAX_METADATA_SEGMENTS;
+use crate::footer::validate_schema_meta;
 use crate::segments::writer::BufferedSegmentSink;
 
 /// Configure a new writer, which can eventually be used to write an [`ArrayStream`] into a sink
@@ -98,6 +100,7 @@ pub struct VortexWriteOptions {
     disable_editions: bool,
     backpressure: Backpressure,
     exclude_dtype: bool,
+    schema: Option<Schema>,
     /// The aggregates to compute for file-level statistics, per field.
     ///
     /// Fields without an explicit selection get pruning aggregates chosen from their dtype.
@@ -126,6 +129,7 @@ impl VortexWriteOptions {
             backpressure: Backpressure::new(),
             session,
             exclude_dtype: false,
+            schema: None,
             file_statistics: FileStatsSelection::new(),
             write_nested_statistics: false,
             write_legacy_statistics: true,
@@ -166,11 +170,26 @@ impl VortexWriteOptions {
         self.backpressure.clone()
     }
 
-    /// Exclude the DType from the Vortex file. You must provide the DType to the reader.
+    /// Exclude the [`DType`] (and any attached `Postscript.schema`) from the Vortex file.
+    ///
+    /// Because `SchemaMeta` is positional relative to the file [`DType`], excluding the [`DType`]
+    /// omits `Postscript.schema` as well. Callers must provide the [`DType`] or [`Schema`] to the
+    /// reader.
     // TODO(ngates): Should we store some sort of DType checksum to make sure the one passed at
     //  read-time is sane? I guess most layouts will have some reasonable validation.
     pub fn exclude_dtype(mut self) -> Self {
         self.exclude_dtype = true;
+        self
+    }
+
+    /// Attach a [`Schema`] carrying generic per-node metadata to persist in `Postscript.schema`
+    /// when non-empty.
+    ///
+    /// The schema's [`DType`] must match the written stream's [`DType`]. When
+    /// [`Self::exclude_dtype`] is enabled, `Postscript.schema` is omitted along with the
+    /// [`DType`].
+    pub fn with_schema(mut self, schema: Schema) -> Self {
+        self.schema = Some(schema);
         self
     }
 
@@ -284,6 +303,33 @@ impl VortexWriteOptions {
         validate_dtype_editions(&self.session, dtype)
     }
 
+    /// Check the configured [`Schema`] against `dtype` and the `Postscript.schema` key limit.
+    ///
+    /// [`Self::write`] performs the same check before writing any bytes, but callers that open or
+    /// truncate the sink first can use this to reject an invalid schema before touching it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a configured schema's [`DType`] differs from `dtype` or if its embedded
+    /// metadata exceeds the wire dictionary key limit.
+    pub fn validate_schema(&self, dtype: &DType) -> VortexResult<()> {
+        let Some(schema) = &self.schema else {
+            return Ok(());
+        };
+        vortex_ensure!(
+            schema.dtype() == dtype,
+            "writer schema dtype must match stream dtype {dtype}, got {}",
+            schema.dtype()
+        );
+        if !self.exclude_dtype
+            && let Some(root_meta) = schema.root_meta()
+        {
+            validate_schema_meta(root_meta)?;
+        }
+
+        Ok(())
+    }
+
     /// Returns a handle that adds metadata segments while the write runs.
     ///
     /// The write reads the handle after the input stream ends, immediately before the footer.
@@ -374,6 +420,8 @@ impl VortexWriteOptions {
         } else {
             ctx
         };
+        let dtype = stream.dtype().clone();
+        self.validate_schema(&dtype)?;
         let strategy = match self.strategy {
             Some(strategy) => strategy,
             None => {
@@ -386,7 +434,6 @@ impl VortexWriteOptions {
                     .build()
             }
         };
-        let dtype = stream.dtype().clone();
         if enforce_editions {
             validate_dtype_editions(&self.session, &dtype)?;
         }
@@ -497,6 +544,9 @@ impl VortexWriteOptions {
             statistics,
             ReadContext::new(ctx.array_ctx().to_ids()),
         );
+        if let Some(schema) = self.schema {
+            footer = footer.with_schema(schema)?;
+        }
 
         // Emit the footer buffers and EOF.
         let (footer_buffers, metadata, approx_byte_size) = footer
