@@ -217,7 +217,8 @@ impl FsstDecodePlan {
             "FSST last codes offset {last_offset} exceeds codes bytes length {}",
             codes.len()
         );
-        let codes = codes.slice(first_offset..last_offset);
+        // Code offsets are byte positions, regardless of the codes buffer's alignment.
+        let codes = codes.slice_unaligned(first_offset..last_offset);
 
         let total_size = total_uncompressed_len(&lengths)?;
 
@@ -296,6 +297,7 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::validity::Validity;
+    use vortex_buffer::Alignment;
     use vortex_buffer::Buffer;
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
@@ -464,9 +466,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::primitive(false)]
-    #[case::chunked(true)]
-    fn test_append_sliced_codes_offsets(#[case] chunked_offsets: bool) -> VortexResult<()> {
+    #[case::primitive(false, false)]
+    #[case::chunked(true, false)]
+    #[case::overaligned_codes(false, true)]
+    fn test_append_sliced_codes_offsets(
+        #[case] chunked_offsets: bool,
+        #[case] overaligned_codes: bool,
+    ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let input = VarBinViewArray::from_iter_str(["alpha", "bravo", "charlie"]).into_array();
         let encoded = fsst_compress(&input, &fsst_train_compressor(&input, &mut ctx)?, &mut ctx)?;
@@ -480,9 +486,15 @@ mod tests {
         } else {
             offsets
         };
+        // Codes decoded from IPC carry the wire alignment, while code offsets are byte positions.
+        let codes_bytes = if overaligned_codes {
+            ByteBuffer::copy_from_aligned(encoded.codes_bytes().as_slice(), Alignment::new(16))
+        } else {
+            encoded.codes_bytes().clone()
+        };
         let codes = VarBinArray::new(
             offsets,
-            encoded.codes_bytes().clone(),
+            codes_bytes,
             DType::Binary(Nullability::NonNullable),
             Validity::NonNullable,
             &mut ctx,

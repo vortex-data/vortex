@@ -8,6 +8,7 @@ use rstest::rstest;
 use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
@@ -28,6 +29,7 @@ use crate::arrays::varbinview::BinaryView;
 use crate::arrays::varbinview::VarBinViewData;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
+use crate::builders::VarBinViewBuilder;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::scalar::Scalar;
@@ -241,6 +243,38 @@ fn execute_scalar_from_overaligned_data_buffer() -> VortexResult<()> {
     )?;
 
     assert_eq!(array.execute_scalar(1, &mut ctx)?, Scalar::from(second));
+    Ok(())
+}
+
+/// A compacting builder slices a partly referenced data buffer down to the referenced range,
+/// which can start at any byte offset, whatever alignment the buffer carries.
+#[test]
+fn compaction_slices_overaligned_data_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let value = "a long value referencing the buffer";
+    let data = format!("_{value}_");
+    let bytes = ByteBuffer::copy_from_aligned(data.as_bytes(), Alignment::new(16));
+    let views = Buffer::copy_from([view_of(&bytes, 1, 1 + value.len())]);
+    let array = VarBinViewArray::try_new(
+        views,
+        Arc::new([bytes]),
+        DType::Utf8(Nullability::NonNullable),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+
+    let mut builder = VarBinViewBuilder::with_compaction_in(
+        array.dtype().clone(),
+        1,
+        1.0,
+        BufferAllocatorRef::statically_allocated(),
+    );
+    array.append_to_builder(&mut builder, &mut ctx)?;
+    let compacted = builder.finish_into_varbinview();
+
+    assert_eq!(compacted.data_buffers()[0].len(), value.len());
+    assert_arrays_eq!(compacted, VarBinViewArray::from_iter_str([value]), &mut ctx);
     Ok(())
 }
 
