@@ -19,19 +19,33 @@ use itertools::Itertools;
 use num_traits::AsPrimitive;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
+use vortex_array::arrays::Chunked;
+use vortex_array::arrays::Decimal;
 use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::Primitive;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::Widen;
+use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::dtype::BigCast;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::DecimalType;
 use vortex_array::dtype::NativeDecimalType;
+use vortex_array::match_each_integer_ptype;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_mask::AllOr;
 use vortex_mask::Mask;
 
+use crate::executor::fused_dict::flatten_non_empty_leaves;
+use crate::executor::fused_dict::gather_map_unchecked;
+use crate::executor::fused_dict::gather_unchecked;
+use crate::executor::fused_dict::is_host_all_valid_int_codes;
+use crate::executor::fused_dict::is_trivially_all_valid;
+use crate::executor::fused_dict::validate_dict_codes;
 use crate::null_buffer::to_null_buffer;
 
 pub(super) fn to_arrow_decimal(
@@ -47,10 +61,24 @@ pub(super) fn to_arrow_decimal(
         )
     })?;
 
+    // Unwrap an already-materialized `Widen` before checking for `Dict`/`Chunked`, so a
+    // `Widen(Dict(..))` or `Widen(Chunked(..))` can take the fused path without executing into a
+    // flat `DecimalArray` first.
+    let unwrapped = match array.as_opt::<Widen>() {
+        Some(widen) => widen.values().clone(),
+        None => array,
+    };
+    if (unwrapped.is::<Dict>() || unwrapped.is::<Chunked>())
+        && let Some(exported) =
+            try_fused_decimal_to_arrow(&unwrapped, decimal_dtype, data_type, ctx)?
+    {
+        return Ok(exported);
+    }
+
     // A `Widen` holds the same values in a narrower child. Exporting the child copies each value
     // once, into the Arrow width. Executing the `Widen` first would also copy each value into the
     // canonical width of `decimal_dtype`.
-    let array = array.execute_until::<Widen>(ctx)?;
+    let array = unwrapped.execute_until::<Widen>(ctx)?;
     let values = match array.as_opt::<Widen>() {
         Some(widen) => widen.values().clone(),
         None => array,
@@ -64,6 +92,478 @@ pub(super) fn to_arrow_decimal(
         DataType::Decimal256(..) => to_arrow_decimal256(values, decimal_dtype, ctx),
         _ => unreachable!("to_arrow_decimal called with non-decimal type"),
     }
+}
+
+/// Widens `values` into an output buffer allocated from `ctx.allocator()`.
+fn widen_buffer<S: Copy, T>(
+    values: &[S],
+    ctx: &ExecutionCtx,
+    convert: impl Fn(S) -> T,
+) -> Buffer<T> {
+    let mut out = ctx.allocator().with_capacity::<T>(values.len());
+    append_widened(values, &mut out, convert);
+    out.freeze()
+}
+
+fn append_widened<S: Copy, T>(values: &[S], out: &mut BufferMut<T>, convert: impl Fn(S) -> T) {
+    out.reserve(values.len());
+    let spare = out.spare_capacity_mut();
+    for (dst, &v) in spare.iter_mut().zip(values) {
+        dst.write(convert(v));
+    }
+    // SAFETY: the loop initialized `values.len()` elements in `spare`.
+    unsafe { out.set_len(out.len() + values.len()) };
+}
+
+enum DecimalLeaf {
+    Plain(DecimalArray),
+    Dict {
+        codes: PrimitiveArray,
+        values: DecimalArray,
+    },
+}
+
+trait FusedDecimalTarget: Copy + 'static {
+    fn supports_lossless(src: DecimalType) -> bool;
+
+    fn append_plain(dec: &DecimalArray, out: &mut BufferMut<Self>);
+
+    /// Gathers dictionary entries into `out` without per-element bounds checks.
+    ///
+    /// # Safety
+    /// Every code in `codes` must satisfy `0 <= code < values.len()`.
+    unsafe fn append_dict(
+        codes: &PrimitiveArray,
+        values: &DecimalArray,
+        out: &mut BufferMut<Self>,
+        ctx: &ExecutionCtx,
+    );
+
+    fn finish(buffer: Buffer<Self>, decimal_dtype: DecimalDType) -> VortexResult<ArrowArrayRef>;
+}
+
+/// Gathers and widens `entries[code]` into `out` without per-element bounds checks.
+///
+/// # Safety
+/// Every code in `codes` must satisfy `0 <= code < entries.len()`.
+unsafe fn append_dict_widened<S: Copy, T: Copy>(
+    codes: &PrimitiveArray,
+    entries: &[S],
+    out: &mut BufferMut<T>,
+    ctx: &ExecutionCtx,
+    convert: impl Fn(S) -> T,
+) {
+    if entries.len() < codes.len() {
+        let widened = widen_buffer(entries, ctx, convert);
+        match_each_integer_ptype!(codes.ptype(), |C| {
+            // SAFETY: caller validated every code is in `0..entries.len()`.
+            unsafe { gather_unchecked(codes.as_slice::<C>(), widened.as_slice(), out) };
+        });
+    } else {
+        match_each_integer_ptype!(codes.ptype(), |C| {
+            // SAFETY: caller validated every code is in `0..entries.len()`.
+            unsafe { gather_map_unchecked(codes.as_slice::<C>(), entries, out, &convert) };
+        });
+    }
+}
+
+/// Gathers `entries[code]` into `out` without per-element bounds checks.
+///
+/// # Safety
+/// Every code in `codes` must satisfy `0 <= code < entries.len()`.
+unsafe fn append_dict_same<T: Copy>(codes: &PrimitiveArray, entries: &[T], out: &mut BufferMut<T>) {
+    match_each_integer_ptype!(codes.ptype(), |C| {
+        // SAFETY: caller validated every code is in `0..entries.len()`.
+        unsafe { gather_unchecked(codes.as_slice::<C>(), entries, out) };
+    });
+}
+
+impl FusedDecimalTarget for i32 {
+    fn supports_lossless(src: DecimalType) -> bool {
+        matches!(src, DecimalType::I8 | DecimalType::I16 | DecimalType::I32)
+    }
+
+    fn append_plain(dec: &DecimalArray, out: &mut BufferMut<Self>) {
+        match dec.values_type() {
+            DecimalType::I8 => append_widened(dec.buffer::<i8>().as_slice(), out, AsPrimitive::as_),
+            DecimalType::I16 => {
+                append_widened(dec.buffer::<i16>().as_slice(), out, AsPrimitive::as_)
+            }
+            DecimalType::I32 => out.extend_from_slice(dec.buffer::<i32>().as_slice()),
+            _ => unreachable!("supports_lossless checked before append_plain"),
+        }
+    }
+
+    unsafe fn append_dict(
+        codes: &PrimitiveArray,
+        values: &DecimalArray,
+        out: &mut BufferMut<Self>,
+        ctx: &ExecutionCtx,
+    ) {
+        match values.values_type() {
+            DecimalType::I8 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i8>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I16 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i16>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I32 => unsafe {
+                append_dict_same(codes, values.buffer::<i32>().as_slice(), out);
+            },
+            _ => unreachable!("supports_lossless checked before append_dict"),
+        }
+    }
+
+    fn finish(buffer: Buffer<Self>, decimal_dtype: DecimalDType) -> VortexResult<ArrowArrayRef> {
+        Ok(Arc::new(
+            ArrowDecimal32Array::new(buffer.into_arrow_scalar_buffer(), None)
+                .with_precision_and_scale(decimal_dtype.precision(), decimal_dtype.scale())?,
+        ))
+    }
+}
+
+impl FusedDecimalTarget for i64 {
+    fn supports_lossless(src: DecimalType) -> bool {
+        matches!(
+            src,
+            DecimalType::I8 | DecimalType::I16 | DecimalType::I32 | DecimalType::I64
+        )
+    }
+
+    fn append_plain(dec: &DecimalArray, out: &mut BufferMut<Self>) {
+        match dec.values_type() {
+            DecimalType::I8 => append_widened(dec.buffer::<i8>().as_slice(), out, AsPrimitive::as_),
+            DecimalType::I16 => {
+                append_widened(dec.buffer::<i16>().as_slice(), out, AsPrimitive::as_)
+            }
+            DecimalType::I32 => {
+                append_widened(dec.buffer::<i32>().as_slice(), out, AsPrimitive::as_)
+            }
+            DecimalType::I64 => out.extend_from_slice(dec.buffer::<i64>().as_slice()),
+            _ => unreachable!("supports_lossless checked before append_plain"),
+        }
+    }
+
+    unsafe fn append_dict(
+        codes: &PrimitiveArray,
+        values: &DecimalArray,
+        out: &mut BufferMut<Self>,
+        ctx: &ExecutionCtx,
+    ) {
+        match values.values_type() {
+            DecimalType::I8 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i8>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I16 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i16>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I32 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i32>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I64 => unsafe {
+                append_dict_same(codes, values.buffer::<i64>().as_slice(), out);
+            },
+            _ => unreachable!("supports_lossless checked before append_dict"),
+        }
+    }
+
+    fn finish(buffer: Buffer<Self>, decimal_dtype: DecimalDType) -> VortexResult<ArrowArrayRef> {
+        Ok(Arc::new(
+            ArrowDecimal64Array::new(buffer.into_arrow_scalar_buffer(), None)
+                .with_precision_and_scale(decimal_dtype.precision(), decimal_dtype.scale())?,
+        ))
+    }
+}
+
+impl FusedDecimalTarget for i128 {
+    fn supports_lossless(src: DecimalType) -> bool {
+        matches!(
+            src,
+            DecimalType::I8
+                | DecimalType::I16
+                | DecimalType::I32
+                | DecimalType::I64
+                | DecimalType::I128
+        )
+    }
+
+    fn append_plain(dec: &DecimalArray, out: &mut BufferMut<Self>) {
+        match dec.values_type() {
+            DecimalType::I8 => append_widened(dec.buffer::<i8>().as_slice(), out, AsPrimitive::as_),
+            DecimalType::I16 => {
+                append_widened(dec.buffer::<i16>().as_slice(), out, AsPrimitive::as_)
+            }
+            DecimalType::I32 => {
+                append_widened(dec.buffer::<i32>().as_slice(), out, AsPrimitive::as_)
+            }
+            DecimalType::I64 => {
+                append_widened(dec.buffer::<i64>().as_slice(), out, AsPrimitive::as_)
+            }
+            DecimalType::I128 => out.extend_from_slice(dec.buffer::<i128>().as_slice()),
+            _ => unreachable!("supports_lossless checked before append_plain"),
+        }
+    }
+
+    unsafe fn append_dict(
+        codes: &PrimitiveArray,
+        values: &DecimalArray,
+        out: &mut BufferMut<Self>,
+        ctx: &ExecutionCtx,
+    ) {
+        match values.values_type() {
+            DecimalType::I8 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i8>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I16 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i16>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I32 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i32>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I64 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i64>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I128 => unsafe {
+                append_dict_same(codes, values.buffer::<i128>().as_slice(), out);
+            },
+            _ => unreachable!("supports_lossless checked before append_dict"),
+        }
+    }
+
+    fn finish(buffer: Buffer<Self>, decimal_dtype: DecimalDType) -> VortexResult<ArrowArrayRef> {
+        Ok(Arc::new(
+            ArrowDecimal128Array::new(buffer.into_arrow_scalar_buffer(), None)
+                .with_precision_and_scale(decimal_dtype.precision(), decimal_dtype.scale())?,
+        ))
+    }
+}
+
+impl FusedDecimalTarget for i256 {
+    fn supports_lossless(_src: DecimalType) -> bool {
+        true
+    }
+
+    fn append_plain(dec: &DecimalArray, out: &mut BufferMut<Self>) {
+        match dec.values_type() {
+            DecimalType::I8 => append_widened(dec.buffer::<i8>().as_slice(), out, AsPrimitive::as_),
+            DecimalType::I16 => {
+                append_widened(dec.buffer::<i16>().as_slice(), out, AsPrimitive::as_)
+            }
+            DecimalType::I32 => {
+                append_widened(dec.buffer::<i32>().as_slice(), out, AsPrimitive::as_)
+            }
+            DecimalType::I64 => {
+                append_widened(dec.buffer::<i64>().as_slice(), out, AsPrimitive::as_)
+            }
+            DecimalType::I128 => {
+                append_widened(dec.buffer::<i128>().as_slice(), out, i256::from_i128)
+            }
+            DecimalType::I256 => {
+                let buf = Buffer::<i256>::from_byte_buffer(dec.buffer_handle().as_host().clone());
+                out.extend_from_slice(buf.as_slice());
+            }
+        }
+    }
+
+    unsafe fn append_dict(
+        codes: &PrimitiveArray,
+        values: &DecimalArray,
+        out: &mut BufferMut<Self>,
+        ctx: &ExecutionCtx,
+    ) {
+        match values.values_type() {
+            DecimalType::I8 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i8>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I16 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i16>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I32 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i32>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I64 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i64>().as_slice(),
+                    out,
+                    ctx,
+                    AsPrimitive::as_,
+                );
+            },
+            DecimalType::I128 => unsafe {
+                append_dict_widened(
+                    codes,
+                    values.buffer::<i128>().as_slice(),
+                    out,
+                    ctx,
+                    i256::from_i128,
+                );
+            },
+            DecimalType::I256 => {
+                let buf =
+                    Buffer::<i256>::from_byte_buffer(values.buffer_handle().as_host().clone());
+                // SAFETY: caller validated every code is in `0..values.len()`.
+                unsafe { append_dict_same(codes, buf.as_slice(), out) };
+            }
+        }
+    }
+
+    fn finish(buffer: Buffer<Self>, decimal_dtype: DecimalDType) -> VortexResult<ArrowArrayRef> {
+        Ok(Arc::new(
+            ArrowDecimal256Array::new(buffer.into_arrow_scalar_buffer(), None)
+                .with_precision_and_scale(decimal_dtype.precision(), decimal_dtype.scale())?,
+        ))
+    }
+}
+
+fn try_fused_decimal_to_arrow(
+    array: &ArrayRef,
+    decimal_dtype: DecimalDType,
+    data_type: &DataType,
+    ctx: &ExecutionCtx,
+) -> VortexResult<Option<ArrowArrayRef>> {
+    match data_type {
+        DataType::Decimal32(..) => try_fused_decimal_typed::<i32>(array, decimal_dtype, ctx),
+        DataType::Decimal64(..) => try_fused_decimal_typed::<i64>(array, decimal_dtype, ctx),
+        DataType::Decimal128(..) => try_fused_decimal_typed::<i128>(array, decimal_dtype, ctx),
+        DataType::Decimal256(..) => try_fused_decimal_typed::<i256>(array, decimal_dtype, ctx),
+        _ => unreachable!("to_arrow_decimal called with non-decimal type"),
+    }
+}
+
+fn try_fused_decimal_typed<T: FusedDecimalTarget>(
+    array: &ArrayRef,
+    decimal_dtype: DecimalDType,
+    ctx: &ExecutionCtx,
+) -> VortexResult<Option<ArrowArrayRef>> {
+    let leaves = flatten_non_empty_leaves(array);
+    let mut parsed = Vec::with_capacity(leaves.len());
+
+    for leaf in leaves {
+        let leaf = match leaf.as_opt::<Widen>() {
+            Some(widen) => widen.values().clone(),
+            None => leaf,
+        };
+        if let Some(dec) = leaf.as_opt::<Decimal>() {
+            if !T::supports_lossless(dec.values_type())
+                || !dec.buffer_handle().is_on_host()
+                || !is_trivially_all_valid(dec.array())?
+            {
+                return Ok(None);
+            }
+            parsed.push(DecimalLeaf::Plain(dec.into_owned()));
+        } else if let Some(dict) = leaf.as_opt::<Dict>() {
+            let Some(codes) = dict.codes().as_opt::<Primitive>() else {
+                return Ok(None);
+            };
+            let values_arr = match dict.values().as_opt::<Widen>() {
+                Some(widen) => widen.values().clone(),
+                None => dict.values().clone(),
+            };
+            let Some(values) = values_arr.as_opt::<Decimal>() else {
+                return Ok(None);
+            };
+            if !is_host_all_valid_int_codes(codes)?
+                || !T::supports_lossless(values.values_type())
+                || !values.buffer_handle().is_on_host()
+                || !is_trivially_all_valid(values.array())?
+            {
+                return Ok(None);
+            }
+            parsed.push(DecimalLeaf::Dict {
+                codes: codes.into_owned(),
+                values: values.into_owned(),
+            });
+        } else {
+            return Ok(None);
+        }
+    }
+
+    let mut out = ctx.allocator().with_capacity::<T>(array.len());
+    for leaf in parsed {
+        match leaf {
+            DecimalLeaf::Plain(dec) => T::append_plain(&dec, &mut out),
+            DecimalLeaf::Dict { codes, values } => {
+                validate_dict_codes(&codes, values.len())?;
+                // SAFETY: `validate_dict_codes` verified every code is in `0..values.len()`.
+                unsafe { T::append_dict(&codes, &values, &mut out, ctx) };
+            }
+        }
+    }
+
+    T::finish(out.freeze(), decimal_dtype).map(Some)
 }
 
 /// Exports `values` as an Arrow `Decimal32` with the precision and scale of `decimal_dtype`.
@@ -82,12 +582,8 @@ fn to_arrow_decimal32(
         .execute_mask(values.as_ref().len(), ctx)?;
 
     let buffer: Buffer<i32> = match values.values_type() {
-        DecimalType::I8 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i8>().into_iter().map(|x| x.as_()))
-        }
-        DecimalType::I16 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i16>().into_iter().map(|x| x.as_()))
-        }
+        DecimalType::I8 => widen_buffer(values.buffer::<i8>().as_slice(), ctx, AsPrimitive::as_),
+        DecimalType::I16 => widen_buffer(values.buffer::<i16>().as_slice(), ctx, AsPrimitive::as_),
         DecimalType::I32 => values.buffer::<i32>(),
         DecimalType::I64 => narrow_values::<i64, i32>(values.buffer::<i64>(), &validity)?,
         DecimalType::I128 => narrow_values::<i128, i32>(values.buffer::<i128>(), &validity)?,
@@ -115,15 +611,9 @@ fn to_arrow_decimal64(
         .execute_mask(values.as_ref().len(), ctx)?;
 
     let buffer: Buffer<i64> = match values.values_type() {
-        DecimalType::I8 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i8>().into_iter().map(|x| x.as_()))
-        }
-        DecimalType::I16 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i16>().into_iter().map(|x| x.as_()))
-        }
-        DecimalType::I32 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i32>().into_iter().map(|x| x.as_()))
-        }
+        DecimalType::I8 => widen_buffer(values.buffer::<i8>().as_slice(), ctx, AsPrimitive::as_),
+        DecimalType::I16 => widen_buffer(values.buffer::<i16>().as_slice(), ctx, AsPrimitive::as_),
+        DecimalType::I32 => widen_buffer(values.buffer::<i32>().as_slice(), ctx, AsPrimitive::as_),
         DecimalType::I64 => values.buffer::<i64>(),
         DecimalType::I128 => narrow_values::<i128, i64>(values.buffer::<i128>(), &validity)?,
         DecimalType::I256 => narrow_values::<vortex_array::dtype::i256, i64>(
@@ -150,18 +640,10 @@ fn to_arrow_decimal128(
         .execute_mask(values.as_ref().len(), ctx)?;
 
     let buffer: Buffer<i128> = match values.values_type() {
-        DecimalType::I8 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i8>().into_iter().map(|x| x.as_()))
-        }
-        DecimalType::I16 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i16>().into_iter().map(|x| x.as_()))
-        }
-        DecimalType::I32 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i32>().into_iter().map(|x| x.as_()))
-        }
-        DecimalType::I64 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i64>().into_iter().map(|x| x.as_()))
-        }
+        DecimalType::I8 => widen_buffer(values.buffer::<i8>().as_slice(), ctx, AsPrimitive::as_),
+        DecimalType::I16 => widen_buffer(values.buffer::<i16>().as_slice(), ctx, AsPrimitive::as_),
+        DecimalType::I32 => widen_buffer(values.buffer::<i32>().as_slice(), ctx, AsPrimitive::as_),
+        DecimalType::I64 => widen_buffer(values.buffer::<i64>().as_slice(), ctx, AsPrimitive::as_),
         DecimalType::I128 => values.buffer::<i128>(),
         DecimalType::I256 => narrow_values::<vortex_array::dtype::i256, i128>(
             values.buffer::<vortex_array::dtype::i256>(),
@@ -187,24 +669,11 @@ fn to_arrow_decimal256(
         .execute_mask(values.as_ref().len(), ctx)?;
 
     let buffer: Buffer<i256> = match values.values_type() {
-        DecimalType::I8 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i8>().into_iter().map(|x| x.as_()))
-        }
-        DecimalType::I16 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i16>().into_iter().map(|x| x.as_()))
-        }
-        DecimalType::I32 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i32>().into_iter().map(|x| x.as_()))
-        }
-        DecimalType::I64 => {
-            Buffer::from_trusted_len_iter(values.buffer::<i64>().into_iter().map(|x| x.as_()))
-        }
-        DecimalType::I128 => Buffer::from_trusted_len_iter(
-            values
-                .buffer::<i128>()
-                .into_iter()
-                .map(|x| vortex_array::dtype::i256::from_i128(x).into()),
-        ),
+        DecimalType::I8 => widen_buffer(values.buffer::<i8>().as_slice(), ctx, AsPrimitive::as_),
+        DecimalType::I16 => widen_buffer(values.buffer::<i16>().as_slice(), ctx, AsPrimitive::as_),
+        DecimalType::I32 => widen_buffer(values.buffer::<i32>().as_slice(), ctx, AsPrimitive::as_),
+        DecimalType::I64 => widen_buffer(values.buffer::<i64>().as_slice(), ctx, AsPrimitive::as_),
+        DecimalType::I128 => widen_buffer(values.buffer::<i128>().as_slice(), ctx, i256::from_i128),
         DecimalType::I256 => {
             Buffer::<i256>::from_byte_buffer(values.buffer_handle().clone().into_host_sync())
         }

@@ -17,6 +17,7 @@ mod decimal;
 mod dictionary;
 mod fixed_size_binary;
 mod fixed_size_list;
+mod fused_dict;
 mod list;
 mod list_view;
 mod map;

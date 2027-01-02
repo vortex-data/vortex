@@ -54,6 +54,7 @@ vortex-session = { workspace = true }
 vortex-temporal = { workspace = true }
 
 [dev-dependencies]
+allocator-api2 = { workspace = true }
 divan = { workspace = true }
 hegeltest = { workspace = true }
 mimalloc = { workspace = true }
