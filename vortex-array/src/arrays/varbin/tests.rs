@@ -5,7 +5,10 @@ use std::sync::LazyLock;
 
 use rstest::fixture;
 use rstest::rstest;
+use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferAllocatorRef;
+use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
@@ -20,6 +23,7 @@ use crate::arrays::VarBinArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::varbin::offsets_tile_utf8;
 use crate::assert_arrays_eq;
+use crate::builders::VarBinViewBuilder;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::scalar::Scalar;
@@ -77,6 +81,42 @@ pub fn slice_array(binary_array: ArrayRef) {
         VarBinViewArray::from_iter_str(["hello world this is a long string"]),
         &mut ctx
     );
+}
+
+/// Values start at arbitrary byte offsets, whatever alignment the heap buffer carries (such as
+/// the 16-byte alignment of a buffer decoded from IPC).
+#[test]
+fn offsets_into_overaligned_heap() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let bytes = ByteBuffer::copy_from_aligned(
+        "_tiny a long referenced value".as_bytes(),
+        Alignment::new(16),
+    );
+    let array = VarBinArray::try_new(
+        buffer![1u32, 5, 29].into_array(),
+        bytes,
+        DType::Utf8(Nullability::NonNullable),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let expected = VarBinViewArray::from_iter_str(["tiny", " a long referenced value"]);
+
+    assert_eq!(
+        array.execute_scalar(1, &mut ctx)?,
+        Scalar::from(" a long referenced value")
+    );
+
+    let mut builder = VarBinViewBuilder::with_capacity_in(
+        array.dtype().clone(),
+        array.len(),
+        BufferAllocatorRef::statically_allocated(),
+    );
+    array.clone().append_to_builder(&mut builder, &mut ctx)?;
+    assert_arrays_eq!(builder.finish_into_varbinview(), expected, &mut ctx);
+
+    assert_arrays_eq!(array, expected, &mut ctx);
+    Ok(())
 }
 
 #[rstest]
