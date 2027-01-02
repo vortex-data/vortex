@@ -420,6 +420,7 @@ mod tests {
             statistics: None,
             footer: footer_segment,
             metadata: Vec::new(),
+            schema: None,
         };
         let buffer = eof_buffer(&postscript)?;
         let file_size = buffer.len() as u64;
@@ -440,6 +441,7 @@ mod tests {
             statistics: None,
             footer: segment(1, 1),
             metadata: Vec::new(),
+            schema: None,
         };
         let buffer = eof_buffer(&postscript)?;
         let declared_size = buffer.len() as u64 - 1;

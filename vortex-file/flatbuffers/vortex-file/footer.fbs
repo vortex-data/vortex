@@ -34,12 +34,78 @@ table Postscript {
     /// User-defined metadata segments keyed by string. Keys must be unique, non-empty, and at most
     /// 64 UTF-8 bytes; readers reject postscripts that violate these limits.
     metadata: [PostscriptMetadata];
+    /// Optional segment containing the dictionary-encoded `SchemaMeta` flatbuffer with generic
+    /// byte-valued per-node metadata. Omitted when the schema carries no metadata.
+    schema: PostscriptSegment;
 }
 
 /// A keyed user-defined metadata segment.
 table PostscriptMetadata {
     key: string (required);
     segment: PostscriptSegment (required);
+}
+
+/// A metadata entry on a `FieldMeta` node, referencing a key in `SchemaMeta.keys`.
+table MetaEntry {
+    /// Index into `SchemaMeta.keys`. Must be unique within its enclosing `FieldMeta`.
+    key_id: uint16;
+    /// Arbitrary byte value owned by the writer or consumer. Absent encodes empty bytes.
+    value: [ubyte];
+}
+
+/// A positional child attachment inside `SparseChildren`, addressing one logical child of the
+/// corresponding `DType` node.
+table ChildMeta {
+    /// Zero-based logical child index within the parent `DType` node. Must be unique within its
+    /// enclosing `SparseChildren`.
+    index: uint32;
+    /// Metadata subtree for the child at `index`.
+    meta: FieldMeta (required);
+}
+
+/// Sparse child metadata entries keyed by logical child index.
+table SparseChildren {
+    entries: [ChildMeta] (required);
+}
+
+/// Dense child metadata entries in positional order `0..entries.len()`.
+///
+/// Empty `FieldMeta` entries represent unannotated children, and trailing unannotated children may
+/// be omitted.
+table DenseChildren {
+    entries: [FieldMeta] (required);
+}
+
+/// Per-level representation for child metadata under a `FieldMeta` node.
+///
+/// Using a tagged union allows adding new child representations in the future while ensuring older
+/// readers fail closed on unknown variants instead of silently dropping children.
+union FieldMetaChildren {
+    SparseChildren,
+    DenseChildren,
+}
+
+/// Positional metadata node mirroring one `DType` node.
+///
+/// Child indices address logical children of the paired `DType`:
+/// - Struct and Union: `0..fields.len()` (or `0..variants.len()`).
+/// - List and FixedSizeList: `0` (element type).
+/// - Map: `0` (key type) and `1` (value type).
+/// - Extension: delegates to its storage dtype.
+/// - Leaf types (`Null`, `Bool`, `Primitive`, `Decimal`, `Utf8`, `Binary`, `FixedSizeBinary`,
+///   `Variant`): no children permitted.
+table FieldMeta {
+    metadata: [MetaEntry];
+    children: FieldMetaChildren;
+}
+
+/// Dictionary-encoded schema metadata tree stored in `Postscript.schema`.
+table SchemaMeta {
+    /// Dictionary of unique UTF-8 metadata keys referenced by `MetaEntry.key_id`, up to
+    /// 65,536 distinct keys. Empty key strings are permitted.
+    keys: [string];
+    /// Root metadata node aligned with the file's root `DType`.
+    root: FieldMeta (required);
 }
 
 /// A `PostscriptSegment` describes the location of a segment in the file without referencing any

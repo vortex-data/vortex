@@ -10,6 +10,111 @@ use crate::flatbuffers::deps::layout::*;
 extern crate alloc;
 
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MIN_FIELD_META_CHILDREN: u8 = 0;
+
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MAX_FIELD_META_CHILDREN: u8 = 2;
+
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+#[allow(non_camel_case_types)]
+pub const ENUM_VALUES_FIELD_META_CHILDREN: [FieldMetaChildren; 3] = [
+    FieldMetaChildren::NONE,
+    FieldMetaChildren::SparseChildren,
+    FieldMetaChildren::DenseChildren,
+];
+
+/// Per-level representation for child metadata under a `FieldMeta` node.
+///
+/// Using a tagged union allows adding new child representations in the future while ensuring older
+/// readers fail closed on unknown variants instead of silently dropping children.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct FieldMetaChildren(pub u8);
+
+#[allow(non_upper_case_globals)]
+impl FieldMetaChildren {
+    pub const NONE: Self = Self(0);
+    pub const SparseChildren: Self = Self(1);
+    pub const DenseChildren: Self = Self(2);
+
+    pub const ENUM_MIN: u8 = 0;
+    pub const ENUM_MAX: u8 = 2;
+    pub const ENUM_VALUES: &'static [Self] = &[
+        Self::NONE,
+        Self::SparseChildren,
+        Self::DenseChildren,
+    ];
+
+    /// Returns the variant's name or "" if unknown.
+    pub fn variant_name(self) -> Option<&'static str> {
+        match self {
+            Self::NONE => Some("NONE"),
+            Self::SparseChildren => Some("SparseChildren"),
+            Self::DenseChildren => Some("DenseChildren"),
+            _ => None,
+        }
+    }
+}
+
+impl ::core::fmt::Debug for FieldMetaChildren {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        if let Some(name) = self.variant_name() {
+            f.write_str(name)
+        } else {
+            f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
+        }
+    }
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for FieldMetaChildren {
+    type Inner = Self;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        let b = unsafe { ::flatbuffers::read_scalar_at::<u8>(buf, loc) };
+        Self(b)
+    }
+}
+
+impl ::flatbuffers::Push for FieldMetaChildren {
+    type Output = FieldMetaChildren;
+
+    #[inline]
+    unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
+        unsafe { ::flatbuffers::emplace_scalar::<u8>(dst, self.0) };
+    }
+}
+
+impl ::flatbuffers::EndianScalar for FieldMetaChildren {
+    type Scalar = u8;
+
+    #[inline]
+    fn to_little_endian(self) -> u8 {
+        self.0.to_le()
+    }
+
+    #[inline]
+    #[allow(clippy::wrong_self_convention)]
+    fn from_little_endian(v: u8) -> Self {
+        let b = u8::from_le(v);
+        Self(b)
+    }
+}
+
+impl<'a> ::flatbuffers::Verifiable for FieldMetaChildren {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        u8::run_verifier(v, pos)
+    }
+}
+
+impl ::flatbuffers::SimpleToVerifyInSlice for FieldMetaChildren {}
+
+pub struct FieldMetaChildrenUnionTableOffset {}
+
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_COMPRESSION_SCHEME: u8 = 0;
 
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
@@ -387,6 +492,7 @@ impl<'a> Postscript<'a> {
     pub const VT_STATISTICS: ::flatbuffers::VOffsetT = 8;
     pub const VT_FOOTER: ::flatbuffers::VOffsetT = 10;
     pub const VT_METADATA: ::flatbuffers::VOffsetT = 12;
+    pub const VT_SCHEMA: ::flatbuffers::VOffsetT = 14;
 
     #[inline]
     pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -399,6 +505,7 @@ impl<'a> Postscript<'a> {
         args: &'args PostscriptArgs<'args>
     ) -> ::flatbuffers::WIPOffset<Postscript<'bldr>> {
         let mut builder = PostscriptBuilder::new(_fbb);
+        if let Some(x) = args.schema { builder.add_schema(x); }
         if let Some(x) = args.metadata { builder.add_metadata(x); }
         if let Some(x) = args.footer { builder.add_footer(x); }
         if let Some(x) = args.statistics { builder.add_statistics(x); }
@@ -453,6 +560,16 @@ impl<'a> Postscript<'a> {
         // which contains a valid value in this slot
         unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<PostscriptMetadata>>>>(Postscript::VT_METADATA, None)}
     }
+
+    /// Optional segment containing the dictionary-encoded `SchemaMeta` flatbuffer with generic
+    /// byte-valued per-node metadata. Omitted when the schema carries no metadata.
+    #[inline]
+    pub fn schema(&self) -> Option<PostscriptSegment<'a>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<PostscriptSegment>>(Postscript::VT_SCHEMA, None)}
+    }
 }
 
 impl ::flatbuffers::Verifiable for Postscript<'_> {
@@ -466,6 +583,7 @@ impl ::flatbuffers::Verifiable for Postscript<'_> {
             .visit_field::<::flatbuffers::ForwardsUOffset<PostscriptSegment>>("statistics", Self::VT_STATISTICS, false)?
             .visit_field::<::flatbuffers::ForwardsUOffset<PostscriptSegment>>("footer", Self::VT_FOOTER, false)?
             .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<PostscriptMetadata>>>>("metadata", Self::VT_METADATA, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<PostscriptSegment>>("schema", Self::VT_SCHEMA, false)?
             .finish();
         Ok(())
     }
@@ -477,6 +595,7 @@ pub struct PostscriptArgs<'a> {
     pub statistics: Option<::flatbuffers::WIPOffset<PostscriptSegment<'a>>>,
     pub footer: Option<::flatbuffers::WIPOffset<PostscriptSegment<'a>>>,
     pub metadata: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<PostscriptMetadata<'a>>>>>,
+    pub schema: Option<::flatbuffers::WIPOffset<PostscriptSegment<'a>>>,
 }
 
 impl<'a> Default for PostscriptArgs<'a> {
@@ -488,6 +607,7 @@ impl<'a> Default for PostscriptArgs<'a> {
             statistics: None,
             footer: None,
             metadata: None,
+            schema: None,
         }
     }
 }
@@ -524,6 +644,11 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> PostscriptBuilder<'a, 'b, A> 
     }
 
     #[inline]
+    pub fn add_schema(&mut self, schema: ::flatbuffers::WIPOffset<PostscriptSegment<'b >>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<PostscriptSegment>>(Postscript::VT_SCHEMA, schema);
+    }
+
+    #[inline]
     pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> PostscriptBuilder<'a, 'b, A> {
         let start = _fbb.start_table();
         PostscriptBuilder {
@@ -547,6 +672,7 @@ impl ::core::fmt::Debug for Postscript<'_> {
         ds.field("statistics", &self.statistics());
         ds.field("footer", &self.footer());
         ds.field("metadata", &self.metadata());
+        ds.field("schema", &self.schema());
         ds.finish()
     }
 }
@@ -673,6 +799,809 @@ impl ::core::fmt::Debug for PostscriptMetadata<'_> {
         let mut ds = f.debug_struct("PostscriptMetadata");
         ds.field("key", &self.key());
         ds.field("segment", &self.segment());
+        ds.finish()
+    }
+}
+
+pub enum MetaEntryOffset {}
+
+/// A metadata entry on a `FieldMeta` node, referencing a key in `SchemaMeta.keys`.
+#[derive(Copy, Clone, PartialEq)]
+pub struct MetaEntry<'a> {
+    pub _tab: ::flatbuffers::Table<'a>,
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for MetaEntry<'a> {
+    type Inner = MetaEntry<'a>;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+    }
+}
+
+impl<'a> MetaEntry<'a> {
+    pub const VT_KEY_ID: ::flatbuffers::VOffsetT = 4;
+    pub const VT_VALUE: ::flatbuffers::VOffsetT = 6;
+
+    #[inline]
+    pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+        MetaEntry { _tab: table }
+    }
+
+    #[allow(unused_mut)]
+    pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+        _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+        args: &'args MetaEntryArgs<'args>
+    ) -> ::flatbuffers::WIPOffset<MetaEntry<'bldr>> {
+        let mut builder = MetaEntryBuilder::new(_fbb);
+        if let Some(x) = args.value { builder.add_value(x); }
+        builder.add_key_id(args.key_id);
+        builder.finish()
+    }
+
+
+    /// Index into `SchemaMeta.keys`. Must be unique within its enclosing `FieldMeta`.
+    #[inline]
+    pub fn key_id(&self) -> u16 {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<u16>(MetaEntry::VT_KEY_ID, Some(0)).unwrap()}
+    }
+
+    /// Arbitrary byte value owned by the writer or consumer. Absent encodes empty bytes.
+    #[inline]
+    pub fn value(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(MetaEntry::VT_VALUE, None)}
+    }
+}
+
+impl ::flatbuffers::Verifiable for MetaEntry<'_> {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        v.visit_table(pos)?
+            .visit_field::<u16>("key_id", Self::VT_KEY_ID, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("value", Self::VT_VALUE, false)?
+            .finish();
+        Ok(())
+    }
+}
+
+pub struct MetaEntryArgs<'a> {
+    pub key_id: u16,
+    pub value: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+}
+
+impl<'a> Default for MetaEntryArgs<'a> {
+    #[inline]
+    fn default() -> Self {
+        MetaEntryArgs {
+            key_id: 0,
+            value: None,
+        }
+    }
+}
+
+pub struct MetaEntryBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+    start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+}
+
+impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> MetaEntryBuilder<'a, 'b, A> {
+    #[inline]
+    pub fn add_key_id(&mut self, key_id: u16) {
+        self.fbb_.push_slot::<u16>(MetaEntry::VT_KEY_ID, key_id, 0);
+    }
+
+    #[inline]
+    pub fn add_value(&mut self, value: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u8>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(MetaEntry::VT_VALUE, value);
+    }
+
+    #[inline]
+    pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> MetaEntryBuilder<'a, 'b, A> {
+        let start = _fbb.start_table();
+        MetaEntryBuilder {
+            fbb_: _fbb,
+            start_: start,
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> ::flatbuffers::WIPOffset<MetaEntry<'a>> {
+        let o = self.fbb_.end_table(self.start_);
+        ::flatbuffers::WIPOffset::new(o.value())
+    }
+}
+
+impl ::core::fmt::Debug for MetaEntry<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut ds = f.debug_struct("MetaEntry");
+        ds.field("key_id", &self.key_id());
+        ds.field("value", &self.value());
+        ds.finish()
+    }
+}
+
+pub enum ChildMetaOffset {}
+
+/// A positional child attachment inside `SparseChildren`, addressing one logical child of the
+/// corresponding `DType` node.
+#[derive(Copy, Clone, PartialEq)]
+pub struct ChildMeta<'a> {
+    pub _tab: ::flatbuffers::Table<'a>,
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for ChildMeta<'a> {
+    type Inner = ChildMeta<'a>;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+    }
+}
+
+impl<'a> ChildMeta<'a> {
+    pub const VT_INDEX: ::flatbuffers::VOffsetT = 4;
+    pub const VT_META: ::flatbuffers::VOffsetT = 6;
+
+    #[inline]
+    pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+        ChildMeta { _tab: table }
+    }
+
+    #[allow(unused_mut)]
+    pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+        _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+        args: &'args ChildMetaArgs<'args>
+    ) -> ::flatbuffers::WIPOffset<ChildMeta<'bldr>> {
+        let mut builder = ChildMetaBuilder::new(_fbb);
+        if let Some(x) = args.meta { builder.add_meta(x); }
+        builder.add_index(args.index);
+        builder.finish()
+    }
+
+
+    /// Zero-based logical child index within the parent `DType` node. Must be unique within its
+    /// enclosing `SparseChildren`.
+    #[inline]
+    pub fn index(&self) -> u32 {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<u32>(ChildMeta::VT_INDEX, Some(0)).unwrap()}
+    }
+
+    /// Metadata subtree for the child at `index`.
+    #[inline]
+    pub fn meta(&self) -> FieldMeta<'a> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<FieldMeta>>(ChildMeta::VT_META, None).unwrap()}
+    }
+}
+
+impl ::flatbuffers::Verifiable for ChildMeta<'_> {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        v.visit_table(pos)?
+            .visit_field::<u32>("index", Self::VT_INDEX, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<FieldMeta>>("meta", Self::VT_META, true)?
+            .finish();
+        Ok(())
+    }
+}
+
+pub struct ChildMetaArgs<'a> {
+    pub index: u32,
+    pub meta: Option<::flatbuffers::WIPOffset<FieldMeta<'a>>>,
+}
+
+impl<'a> Default for ChildMetaArgs<'a> {
+    #[inline]
+    fn default() -> Self {
+        ChildMetaArgs {
+            index: 0,
+            meta: None, // required field
+        }
+    }
+}
+
+pub struct ChildMetaBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+    start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+}
+
+impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> ChildMetaBuilder<'a, 'b, A> {
+    #[inline]
+    pub fn add_index(&mut self, index: u32) {
+        self.fbb_.push_slot::<u32>(ChildMeta::VT_INDEX, index, 0);
+    }
+
+    #[inline]
+    pub fn add_meta(&mut self, meta: ::flatbuffers::WIPOffset<FieldMeta<'b >>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<FieldMeta>>(ChildMeta::VT_META, meta);
+    }
+
+    #[inline]
+    pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> ChildMetaBuilder<'a, 'b, A> {
+        let start = _fbb.start_table();
+        ChildMetaBuilder {
+            fbb_: _fbb,
+            start_: start,
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> ::flatbuffers::WIPOffset<ChildMeta<'a>> {
+        let o = self.fbb_.end_table(self.start_);
+        self.fbb_.required(o, ChildMeta::VT_META,"meta");
+        ::flatbuffers::WIPOffset::new(o.value())
+    }
+}
+
+impl ::core::fmt::Debug for ChildMeta<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut ds = f.debug_struct("ChildMeta");
+        ds.field("index", &self.index());
+        ds.field("meta", &self.meta());
+        ds.finish()
+    }
+}
+
+pub enum SparseChildrenOffset {}
+
+/// Sparse child metadata entries keyed by logical child index.
+#[derive(Copy, Clone, PartialEq)]
+pub struct SparseChildren<'a> {
+    pub _tab: ::flatbuffers::Table<'a>,
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for SparseChildren<'a> {
+    type Inner = SparseChildren<'a>;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+    }
+}
+
+impl<'a> SparseChildren<'a> {
+    pub const VT_ENTRIES: ::flatbuffers::VOffsetT = 4;
+
+    #[inline]
+    pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+        SparseChildren { _tab: table }
+    }
+
+    #[allow(unused_mut)]
+    pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+        _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+        args: &'args SparseChildrenArgs<'args>
+    ) -> ::flatbuffers::WIPOffset<SparseChildren<'bldr>> {
+        let mut builder = SparseChildrenBuilder::new(_fbb);
+        if let Some(x) = args.entries { builder.add_entries(x); }
+        builder.finish()
+    }
+
+
+    #[inline]
+    pub fn entries(&self) -> ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<ChildMeta<'a>>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<ChildMeta>>>>(SparseChildren::VT_ENTRIES, None).unwrap()}
+    }
+}
+
+impl ::flatbuffers::Verifiable for SparseChildren<'_> {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        v.visit_table(pos)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<ChildMeta>>>>("entries", Self::VT_ENTRIES, true)?
+            .finish();
+        Ok(())
+    }
+}
+
+pub struct SparseChildrenArgs<'a> {
+    pub entries: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<ChildMeta<'a>>>>>,
+}
+
+impl<'a> Default for SparseChildrenArgs<'a> {
+    #[inline]
+    fn default() -> Self {
+        SparseChildrenArgs {
+            entries: None, // required field
+        }
+    }
+}
+
+pub struct SparseChildrenBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+    start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+}
+
+impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> SparseChildrenBuilder<'a, 'b, A> {
+    #[inline]
+    pub fn add_entries(&mut self, entries: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , ::flatbuffers::ForwardsUOffset<ChildMeta<'b >>>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(SparseChildren::VT_ENTRIES, entries);
+    }
+
+    #[inline]
+    pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> SparseChildrenBuilder<'a, 'b, A> {
+        let start = _fbb.start_table();
+        SparseChildrenBuilder {
+            fbb_: _fbb,
+            start_: start,
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> ::flatbuffers::WIPOffset<SparseChildren<'a>> {
+        let o = self.fbb_.end_table(self.start_);
+        self.fbb_.required(o, SparseChildren::VT_ENTRIES,"entries");
+        ::flatbuffers::WIPOffset::new(o.value())
+    }
+}
+
+impl ::core::fmt::Debug for SparseChildren<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut ds = f.debug_struct("SparseChildren");
+        ds.field("entries", &self.entries());
+        ds.finish()
+    }
+}
+
+pub enum DenseChildrenOffset {}
+
+/// Dense child metadata entries in positional order `0..entries.len()`.
+///
+/// Empty `FieldMeta` entries represent unannotated children, and trailing unannotated children may
+/// be omitted.
+#[derive(Copy, Clone, PartialEq)]
+pub struct DenseChildren<'a> {
+    pub _tab: ::flatbuffers::Table<'a>,
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for DenseChildren<'a> {
+    type Inner = DenseChildren<'a>;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+    }
+}
+
+impl<'a> DenseChildren<'a> {
+    pub const VT_ENTRIES: ::flatbuffers::VOffsetT = 4;
+
+    #[inline]
+    pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+        DenseChildren { _tab: table }
+    }
+
+    #[allow(unused_mut)]
+    pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+        _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+        args: &'args DenseChildrenArgs<'args>
+    ) -> ::flatbuffers::WIPOffset<DenseChildren<'bldr>> {
+        let mut builder = DenseChildrenBuilder::new(_fbb);
+        if let Some(x) = args.entries { builder.add_entries(x); }
+        builder.finish()
+    }
+
+
+    #[inline]
+    pub fn entries(&self) -> ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<FieldMeta<'a>>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<FieldMeta>>>>(DenseChildren::VT_ENTRIES, None).unwrap()}
+    }
+}
+
+impl ::flatbuffers::Verifiable for DenseChildren<'_> {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        v.visit_table(pos)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<FieldMeta>>>>("entries", Self::VT_ENTRIES, true)?
+            .finish();
+        Ok(())
+    }
+}
+
+pub struct DenseChildrenArgs<'a> {
+    pub entries: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<FieldMeta<'a>>>>>,
+}
+
+impl<'a> Default for DenseChildrenArgs<'a> {
+    #[inline]
+    fn default() -> Self {
+        DenseChildrenArgs {
+            entries: None, // required field
+        }
+    }
+}
+
+pub struct DenseChildrenBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+    start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+}
+
+impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> DenseChildrenBuilder<'a, 'b, A> {
+    #[inline]
+    pub fn add_entries(&mut self, entries: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , ::flatbuffers::ForwardsUOffset<FieldMeta<'b >>>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(DenseChildren::VT_ENTRIES, entries);
+    }
+
+    #[inline]
+    pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> DenseChildrenBuilder<'a, 'b, A> {
+        let start = _fbb.start_table();
+        DenseChildrenBuilder {
+            fbb_: _fbb,
+            start_: start,
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> ::flatbuffers::WIPOffset<DenseChildren<'a>> {
+        let o = self.fbb_.end_table(self.start_);
+        self.fbb_.required(o, DenseChildren::VT_ENTRIES,"entries");
+        ::flatbuffers::WIPOffset::new(o.value())
+    }
+}
+
+impl ::core::fmt::Debug for DenseChildren<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut ds = f.debug_struct("DenseChildren");
+        ds.field("entries", &self.entries());
+        ds.finish()
+    }
+}
+
+pub enum FieldMetaOffset {}
+
+/// Positional metadata node mirroring one `DType` node.
+///
+/// Child indices address logical children of the paired `DType`:
+/// - Struct and Union: `0..fields.len()` (or `0..variants.len()`).
+/// - List and FixedSizeList: `0` (element type).
+/// - Map: `0` (key type) and `1` (value type).
+/// - Extension: delegates to its storage dtype.
+/// - Leaf types (`Null`, `Bool`, `Primitive`, `Decimal`, `Utf8`, `Binary`, `FixedSizeBinary`,
+///   `Variant`): no children permitted.
+#[derive(Copy, Clone, PartialEq)]
+pub struct FieldMeta<'a> {
+    pub _tab: ::flatbuffers::Table<'a>,
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for FieldMeta<'a> {
+    type Inner = FieldMeta<'a>;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+    }
+}
+
+impl<'a> FieldMeta<'a> {
+    pub const VT_METADATA: ::flatbuffers::VOffsetT = 4;
+    pub const VT_CHILDREN_TYPE: ::flatbuffers::VOffsetT = 6;
+    pub const VT_CHILDREN: ::flatbuffers::VOffsetT = 8;
+
+    #[inline]
+    pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+        FieldMeta { _tab: table }
+    }
+
+    #[allow(unused_mut)]
+    pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+        _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+        args: &'args FieldMetaArgs<'args>
+    ) -> ::flatbuffers::WIPOffset<FieldMeta<'bldr>> {
+        let mut builder = FieldMetaBuilder::new(_fbb);
+        if let Some(x) = args.children { builder.add_children(x); }
+        if let Some(x) = args.metadata { builder.add_metadata(x); }
+        builder.add_children_type(args.children_type);
+        builder.finish()
+    }
+
+
+    #[inline]
+    pub fn metadata(&self) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<MetaEntry<'a>>>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<MetaEntry>>>>(FieldMeta::VT_METADATA, None)}
+    }
+
+    #[inline]
+    pub fn children_type(&self) -> FieldMetaChildren {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<FieldMetaChildren>(FieldMeta::VT_CHILDREN_TYPE, Some(FieldMetaChildren::NONE)).unwrap()}
+    }
+
+    #[inline]
+    pub fn children(&self) -> Option<::flatbuffers::Table<'a>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Table<'a>>>(FieldMeta::VT_CHILDREN, None)}
+    }
+
+    #[inline]
+    #[allow(non_snake_case)]
+    pub fn children_as_sparse_children(&self) -> Option<SparseChildren<'a>> {
+        if self.children_type() == FieldMetaChildren::SparseChildren {
+            self.children().map(|t| {
+                // Safety:
+                // Created from a valid Table for this object
+                // Which contains a valid union in this slot
+                unsafe { SparseChildren::init_from_table(t) }
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[allow(non_snake_case)]
+    pub fn children_as_dense_children(&self) -> Option<DenseChildren<'a>> {
+        if self.children_type() == FieldMetaChildren::DenseChildren {
+            self.children().map(|t| {
+                // Safety:
+                // Created from a valid Table for this object
+                // Which contains a valid union in this slot
+                unsafe { DenseChildren::init_from_table(t) }
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl ::flatbuffers::Verifiable for FieldMeta<'_> {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        v.visit_table(pos)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<MetaEntry>>>>("metadata", Self::VT_METADATA, false)?
+            .visit_union::<FieldMetaChildren, _>("children_type", Self::VT_CHILDREN_TYPE, "children", Self::VT_CHILDREN, false, |key, v, pos| {
+                match key {
+                    FieldMetaChildren::SparseChildren => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<SparseChildren>>("FieldMetaChildren::SparseChildren", pos),
+                    FieldMetaChildren::DenseChildren => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<DenseChildren>>("FieldMetaChildren::DenseChildren", pos),
+                    _ => Ok(()),
+                }
+            })?
+            .finish();
+        Ok(())
+    }
+}
+
+pub struct FieldMetaArgs<'a> {
+    pub metadata: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<MetaEntry<'a>>>>>,
+    pub children_type: FieldMetaChildren,
+    pub children: Option<::flatbuffers::WIPOffset<::flatbuffers::UnionWIPOffset>>,
+}
+
+impl<'a> Default for FieldMetaArgs<'a> {
+    #[inline]
+    fn default() -> Self {
+        FieldMetaArgs {
+            metadata: None,
+            children_type: FieldMetaChildren::NONE,
+            children: None,
+        }
+    }
+}
+
+pub struct FieldMetaBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+    start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+}
+
+impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> FieldMetaBuilder<'a, 'b, A> {
+    #[inline]
+    pub fn add_metadata(&mut self, metadata: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , ::flatbuffers::ForwardsUOffset<MetaEntry<'b >>>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(FieldMeta::VT_METADATA, metadata);
+    }
+
+    #[inline]
+    pub fn add_children_type(&mut self, children_type: FieldMetaChildren) {
+        self.fbb_.push_slot::<FieldMetaChildren>(FieldMeta::VT_CHILDREN_TYPE, children_type, FieldMetaChildren::NONE);
+    }
+
+    #[inline]
+    pub fn add_children(&mut self, children: ::flatbuffers::WIPOffset<::flatbuffers::UnionWIPOffset>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(FieldMeta::VT_CHILDREN, children);
+    }
+
+    #[inline]
+    pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> FieldMetaBuilder<'a, 'b, A> {
+        let start = _fbb.start_table();
+        FieldMetaBuilder {
+            fbb_: _fbb,
+            start_: start,
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> ::flatbuffers::WIPOffset<FieldMeta<'a>> {
+        let o = self.fbb_.end_table(self.start_);
+        ::flatbuffers::WIPOffset::new(o.value())
+    }
+}
+
+impl ::core::fmt::Debug for FieldMeta<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut ds = f.debug_struct("FieldMeta");
+        ds.field("metadata", &self.metadata());
+        ds.field("children_type", &self.children_type());
+        match self.children_type() {
+            FieldMetaChildren::SparseChildren => {
+                if let Some(x) = self.children_as_sparse_children() {
+                    ds.field("children", &x)
+                } else {
+                    ds.field("children", &"InvalidFlatbuffer: Union discriminant does not match value.")
+                }
+            },
+            FieldMetaChildren::DenseChildren => {
+                if let Some(x) = self.children_as_dense_children() {
+                    ds.field("children", &x)
+                } else {
+                    ds.field("children", &"InvalidFlatbuffer: Union discriminant does not match value.")
+                }
+            },
+            _ => {
+                let x: Option<()> = None;
+                ds.field("children", &x)
+            },
+        };
+        ds.finish()
+    }
+}
+
+pub enum SchemaMetaOffset {}
+
+/// Dictionary-encoded schema metadata tree stored in `Postscript.schema`.
+#[derive(Copy, Clone, PartialEq)]
+pub struct SchemaMeta<'a> {
+    pub _tab: ::flatbuffers::Table<'a>,
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for SchemaMeta<'a> {
+    type Inner = SchemaMeta<'a>;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+    }
+}
+
+impl<'a> SchemaMeta<'a> {
+    pub const VT_KEYS: ::flatbuffers::VOffsetT = 4;
+    pub const VT_ROOT: ::flatbuffers::VOffsetT = 6;
+
+    #[inline]
+    pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+        SchemaMeta { _tab: table }
+    }
+
+    #[allow(unused_mut)]
+    pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+        _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+        args: &'args SchemaMetaArgs<'args>
+    ) -> ::flatbuffers::WIPOffset<SchemaMeta<'bldr>> {
+        let mut builder = SchemaMetaBuilder::new(_fbb);
+        if let Some(x) = args.root { builder.add_root(x); }
+        if let Some(x) = args.keys { builder.add_keys(x); }
+        builder.finish()
+    }
+
+
+    /// Dictionary of unique UTF-8 metadata keys referenced by `MetaEntry.key_id`, up to
+    /// 65,536 distinct keys. Empty key strings are permitted.
+    #[inline]
+    pub fn keys(&self) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>>>(SchemaMeta::VT_KEYS, None)}
+    }
+
+    /// Root metadata node aligned with the file's root `DType`.
+    #[inline]
+    pub fn root(&self) -> FieldMeta<'a> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<FieldMeta>>(SchemaMeta::VT_ROOT, None).unwrap()}
+    }
+}
+
+impl ::flatbuffers::Verifiable for SchemaMeta<'_> {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        v.visit_table(pos)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<&'_ str>>>>("keys", Self::VT_KEYS, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<FieldMeta>>("root", Self::VT_ROOT, true)?
+            .finish();
+        Ok(())
+    }
+}
+
+pub struct SchemaMetaArgs<'a> {
+    pub keys: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>>>,
+    pub root: Option<::flatbuffers::WIPOffset<FieldMeta<'a>>>,
+}
+
+impl<'a> Default for SchemaMetaArgs<'a> {
+    #[inline]
+    fn default() -> Self {
+        SchemaMetaArgs {
+            keys: None,
+            root: None, // required field
+        }
+    }
+}
+
+pub struct SchemaMetaBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+    start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+}
+
+impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> SchemaMetaBuilder<'a, 'b, A> {
+    #[inline]
+    pub fn add_keys(&mut self, keys: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , ::flatbuffers::ForwardsUOffset<&'b  str>>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(SchemaMeta::VT_KEYS, keys);
+    }
+
+    #[inline]
+    pub fn add_root(&mut self, root: ::flatbuffers::WIPOffset<FieldMeta<'b >>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<FieldMeta>>(SchemaMeta::VT_ROOT, root);
+    }
+
+    #[inline]
+    pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> SchemaMetaBuilder<'a, 'b, A> {
+        let start = _fbb.start_table();
+        SchemaMetaBuilder {
+            fbb_: _fbb,
+            start_: start,
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> ::flatbuffers::WIPOffset<SchemaMeta<'a>> {
+        let o = self.fbb_.end_table(self.start_);
+        self.fbb_.required(o, SchemaMeta::VT_ROOT,"root");
+        ::flatbuffers::WIPOffset::new(o.value())
+    }
+}
+
+impl ::core::fmt::Debug for SchemaMeta<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut ds = f.debug_struct("SchemaMeta");
+        ds.field("keys", &self.keys());
+        ds.field("root", &self.root());
         ds.finish()
     }
 }

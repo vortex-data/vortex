@@ -180,6 +180,7 @@ impl FooterSerializer {
             statistics: statistics_segment,
             footer: footer_segment,
             metadata: metadata_segments,
+            schema: None,
         };
         let postscript_buffer = postscript.write_flatbuffer_bytes()?;
         if postscript_buffer.len() > MAX_POSTSCRIPT_SIZE as usize {
