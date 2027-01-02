@@ -57,9 +57,8 @@ pub struct ProcessedProjection {
 /// Trait for converting DataFusion expressions to Vortex ones.
 ///
 /// Custom converters implement a single schema-aware decision. Conversion should preserve
-/// DataFusion values, nulls, and evaluation errors; see [`DefaultExpressionConverter`] for
-/// the arithmetic exception. Unsupported expressions remain in DataFusion, including when a
-/// file's schema adapter introduces them.
+/// DataFusion values, nulls, and evaluation errors. Unsupported expressions remain in
+/// DataFusion, including when a file's schema adapter introduces them.
 ///
 /// With the default expression adapter, a file scan may convert exact filters and projections
 /// against a schema that holds only the columns, and the struct children read through `get_field`,
@@ -258,9 +257,10 @@ pub(crate) fn raw_projection(
 
 /// The default [`ExpressionConverter`] implementation.
 ///
-/// Supported arithmetic is pushed down using Vortex semantics, including its checked
-/// integer arithmetic. Matching DataFusion's overflow behavior is deferred to a future patch.
-/// This difference is accepted for both filters and projections. Nested struct field access
+/// Supported arithmetic preserves DataFusion's overflow semantics: checked integer arithmetic
+/// (`fail_on_overflow = true`), integer division, floating-point, and decimal arithmetic are
+/// pushed down, while wrapping integer `+`, `-`, and `*` (`fail_on_overflow = false`) stay in
+/// DataFusion. Nested struct field access
 /// matches DataFusion: a null parent produces a null child on both sides.
 /// Field access through an extension can run natively when Arrow exposes its Vortex storage and
 /// the selected field exports without plugins.

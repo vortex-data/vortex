@@ -573,7 +573,7 @@ async fn test_lambda_projection_with_pushdown() -> anyhow::Result<()> {
             "SELECT id, \
                     array_sum(array_transform(xs, lambda x: x IS NOT NULL)) AS n_valid, \
                     array_sum(xs) AS total, \
-                    array_transform(xs, lambda x: x + 1) AS incremented \
+                    array_transform(xs, lambda x: CAST(x AS DOUBLE) + 1.0) AS incremented \
              FROM written_lists \
              ORDER BY id",
         )
@@ -582,12 +582,12 @@ async fn test_lambda_projection_with_pushdown() -> anyhow::Result<()> {
         .await?;
 
     assert_snapshot!(pretty_format_batches(&result)?, @r"
-        +----+---------+-------+-------------+
-        | id | n_valid | total | incremented |
-        +----+---------+-------+-------------+
-        | 1  | 2.0     | 3.0   | [2, , 3]    |
-        | 2  | 2.0     | 0.0   | [1, 1]      |
-        +----+---------+-------+-------------+
+        +----+---------+-------+--------------+
+        | id | n_valid | total | incremented  |
+        +----+---------+-------+--------------+
+        | 1  | 2.0     | 3.0   | [2.0, , 3.0] |
+        | 2  | 2.0     | 0.0   | [1.0, 1.0]   |
+        +----+---------+-------+--------------+
         ");
     assert_eq!(converter.fallbacks.load(Ordering::Relaxed), 0);
 
@@ -597,7 +597,7 @@ async fn test_lambda_projection_with_pushdown() -> anyhow::Result<()> {
         .sql(
             "SELECT id, \
                     array_sum(xs) AS total, \
-                    array_transform(xs, lambda x: x + id) AS shifted \
+                    array_transform(xs, lambda x: CAST(x AS DOUBLE) + CAST(id AS DOUBLE)) AS shifted \
              FROM written_lists \
              ORDER BY id",
         )
@@ -606,12 +606,12 @@ async fn test_lambda_projection_with_pushdown() -> anyhow::Result<()> {
         .await?;
 
     assert_snapshot!(pretty_format_batches(&result)?, @r"
-        +----+-------+----------+
-        | id | total | shifted  |
-        +----+-------+----------+
-        | 1  | 3.0   | [2, , 3] |
-        | 2  | 0.0   | [2, 2]   |
-        +----+-------+----------+
+        +----+-------+--------------+
+        | id | total | shifted      |
+        +----+-------+--------------+
+        | 1  | 3.0   | [2.0, , 3.0] |
+        | 2  | 0.0   | [2.0, 2.0]   |
+        +----+-------+--------------+
         ");
     assert!(converter.fallbacks.load(Ordering::Relaxed) > 0);
 

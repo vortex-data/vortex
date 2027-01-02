@@ -1669,15 +1669,21 @@ fn test_projection_ignores_unreferenced_unsupported_field() -> DFResult<()> {
         Field::new("b", DataType::Int32, false),
     ]);
     let projection = ProjectionExprs::from(vec![ProjectionExpr::new(
-        Arc::new(df_expr::BinaryExpr::new(
-            Arc::new(df_expr::Column::new("b", 2)),
-            DFOperator::Plus,
-            Arc::new(df_expr::BinaryExpr::new(
-                Arc::new(df_expr::Column::new("a", 0)),
-                DFOperator::Plus,
+        Arc::new(
+            df_expr::BinaryExpr::new(
                 Arc::new(df_expr::Column::new("b", 2)),
-            )),
-        )),
+                DFOperator::Plus,
+                Arc::new(
+                    df_expr::BinaryExpr::new(
+                        Arc::new(df_expr::Column::new("a", 0)),
+                        DFOperator::Plus,
+                        Arc::new(df_expr::Column::new("b", 2)),
+                    )
+                    .with_fail_on_overflow(true),
+                ),
+            )
+            .with_fail_on_overflow(true),
+        ),
         "sum",
     )]);
     let output_schema = projection.project_schema(&schema)?;
@@ -2820,12 +2826,13 @@ fn test_encoded_comparison_matches_datafusion(
 }
 
 #[rstest]
-#[case::add(DFOperator::Plus)]
-#[case::sub(DFOperator::Minus)]
-#[case::mul(DFOperator::Multiply)]
-#[case::div(DFOperator::Divide)]
-fn test_integer_arithmetic_pushdown_ignores_overflow_mode(
+#[case::add(DFOperator::Plus, false)]
+#[case::sub(DFOperator::Minus, false)]
+#[case::mul(DFOperator::Multiply, false)]
+#[case::div(DFOperator::Divide, true)]
+fn test_integer_arithmetic_pushdown_respects_overflow_mode(
     #[case] op: DFOperator,
+    #[case] converts_when_wrapping: bool,
     #[values(false, true)] checked: bool,
 ) -> DFResult<()> {
     let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
@@ -2837,7 +2844,8 @@ fn test_integer_arithmetic_pushdown_ignores_overflow_mode(
         )
         .with_fail_on_overflow(checked),
     );
-    assert!(converts(&expr, &schema)?);
+    let expected = checked || converts_when_wrapping;
+    assert_eq!(converts(&expr, &schema)?, expected);
     Ok(())
 }
 
@@ -2846,10 +2854,7 @@ fn test_integer_arithmetic_pushdown_ignores_overflow_mode(
 #[case::sub(DFOperator::Minus)]
 #[case::mul(DFOperator::Multiply)]
 #[case::div(DFOperator::Divide)]
-fn test_native_integer_arithmetic(
-    #[case] op: DFOperator,
-    #[values(false, true)] checked: bool,
-) -> anyhow::Result<()> {
+fn test_native_integer_arithmetic(#[case] op: DFOperator) -> anyhow::Result<()> {
     let batch = arrow_array::record_batch!(
         ("a", Int32, vec![Some(-12), Some(0), Some(12), None]),
         ("b", Int32, vec![-2, 2, 2, 0])
@@ -2861,10 +2866,347 @@ fn test_native_integer_arithmetic(
                 op,
                 Arc::new(df_expr::Column::new("b", 1)),
             )
-            .with_fail_on_overflow(checked),
+            .with_fail_on_overflow(true),
         ),
         batch,
     )
+}
+
+#[rstest]
+#[case::add(DFOperator::Plus, i32::MAX, 1)]
+#[case::sub(DFOperator::Minus, i32::MIN, 1)]
+#[case::mul(DFOperator::Multiply, i32::MAX, 2)]
+fn test_integer_arithmetic_overflow_semantics(
+    #[case] op: DFOperator,
+    #[case] lhs: i32,
+    #[case] rhs: i32,
+) -> anyhow::Result<()> {
+    let batch = arrow_array::record_batch!(("a", Int32, vec![Some(lhs), None]))?;
+    let schema = batch.schema();
+    let wrapping: Arc<dyn PhysicalExpr> = Arc::new(
+        df_expr::BinaryExpr::new(
+            Arc::new(df_expr::Column::new("a", 0)),
+            op,
+            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(rhs)))),
+        )
+        .with_fail_on_overflow(false),
+    );
+    // Wrapping integer arithmetic must stay in DataFusion rather than failing in Vortex.
+    assert!(!converts(&wrapping, &schema)?);
+    assert!(wrapping.evaluate(&batch).is_ok());
+
+    let checked: Arc<dyn PhysicalExpr> = Arc::new(
+        df_expr::BinaryExpr::new(
+            Arc::new(df_expr::Column::new("a", 0)),
+            op,
+            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(rhs)))),
+        )
+        .with_fail_on_overflow(true),
+    );
+    // Checked integer arithmetic converts and fails on overflow in both engines.
+    let session = VortexSession::default();
+    let converted = DefaultExpressionConverter::new(session.clone())
+        .try_convert(&checked, &schema)?
+        .expect("checked integer arithmetic should convert");
+    let mut ctx = session.create_execution_ctx();
+    let input = session
+        .arrow()
+        .from_arrow_record_batch(batch.clone(), &schema)?;
+    assert!(
+        input
+            .apply(&converted)?
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
+    );
+    assert!(checked.evaluate(&batch).is_err());
+    Ok(())
+}
+
+#[test]
+fn test_integer_arithmetic_unsigned_underflow_and_dictionary_overflow_mode() -> anyhow::Result<()> {
+    // Unsigned underflow: 0u32 - 1u32 wraps when fail_on_overflow = false.
+    let u32_batch = arrow_array::record_batch!(("a", UInt32, vec![Some(0u32), None]))?;
+    let u32_schema = u32_batch.schema();
+    let wrapping_sub: Arc<dyn PhysicalExpr> = Arc::new(
+        df_expr::BinaryExpr::new(
+            Arc::new(df_expr::Column::new("a", 0)),
+            DFOperator::Minus,
+            Arc::new(df_expr::Literal::new(ScalarValue::UInt32(Some(1)))),
+        )
+        .with_fail_on_overflow(false),
+    );
+    assert!(!converts(&wrapping_sub, &u32_schema)?);
+    assert!(wrapping_sub.evaluate(&u32_batch).is_ok());
+
+    let checked_sub: Arc<dyn PhysicalExpr> = Arc::new(
+        df_expr::BinaryExpr::new(
+            Arc::new(df_expr::Column::new("a", 0)),
+            DFOperator::Minus,
+            Arc::new(df_expr::Literal::new(ScalarValue::UInt32(Some(1)))),
+        )
+        .with_fail_on_overflow(true),
+    );
+    let session = VortexSession::default();
+    let converted = DefaultExpressionConverter::new(session.clone())
+        .try_convert(&checked_sub, &u32_schema)?
+        .expect("checked unsigned subtraction should convert");
+    let mut ctx = session.create_execution_ctx();
+    let input = session
+        .arrow()
+        .from_arrow_record_batch(u32_batch.clone(), &u32_schema)?;
+    assert!(
+        input
+            .apply(&converted)?
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
+    );
+    assert!(checked_sub.evaluate(&u32_batch).is_err());
+
+    // Dictionary-wrapped integer also respects fail_on_overflow.
+    let dict_schema = Schema::new(vec![Field::new(
+        "d",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32)),
+        true,
+    )]);
+    let dict_wrapping: Arc<dyn PhysicalExpr> = Arc::new(
+        df_expr::BinaryExpr::new(
+            Arc::new(df_expr::Column::new("d", 0)),
+            DFOperator::Plus,
+            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(1)))),
+        )
+        .with_fail_on_overflow(false),
+    );
+    assert!(!converts(&dict_wrapping, &dict_schema)?);
+    Ok(())
+}
+
+#[rstest]
+#[case::int8_to_int16(DataType::Int8, DataType::Int16)]
+#[case::int8_to_int32(DataType::Int8, DataType::Int32)]
+#[case::int8_to_int64(DataType::Int8, DataType::Int64)]
+#[case::uint8_to_uint64(DataType::UInt8, DataType::UInt64)]
+#[case::uint8_to_int16(DataType::UInt8, DataType::Int16)]
+#[case::float32_to_float64(DataType::Float32, DataType::Float64)]
+#[case::same_type(DataType::Int32, DataType::Int32)]
+fn test_try_cast_lossless_converts(
+    #[case] source: DataType,
+    #[case] target: DataType,
+) -> DFResult<()> {
+    let schema = Schema::new(vec![Field::new("a", source, true)]);
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::TryCastExpr::new(
+        Arc::new(df_expr::Column::new("a", 0)),
+        target,
+    ));
+    assert!(converts(&expr, &schema)?);
+    Ok(())
+}
+
+#[rstest]
+#[case::utf8_to_int32(DataType::Utf8, DataType::Int32)]
+#[case::int64_to_int32(DataType::Int64, DataType::Int32)]
+#[case::float64_to_int64(DataType::Float64, DataType::Int64)]
+#[case::int32_to_uint32(DataType::Int32, DataType::UInt32)]
+#[case::large_list_to_list(
+    DataType::LargeList(Arc::new(Field::new("item", DataType::Int32, true))),
+    DataType::List(Arc::new(Field::new("item", DataType::Int32, true)))
+)]
+fn test_try_cast_fallible_declined(
+    #[case] source: DataType,
+    #[case] target: DataType,
+) -> DFResult<()> {
+    let schema = Schema::new(vec![Field::new("a", source, true)]);
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::TryCastExpr::new(
+        Arc::new(df_expr::Column::new("a", 0)),
+        target,
+    ));
+    assert!(!converts(&expr, &schema)?);
+    Ok(())
+}
+
+#[test]
+fn test_native_try_cast_matches_datafusion() -> anyhow::Result<()> {
+    let batch = RecordBatch::try_from_iter([
+        (
+            "i8_col",
+            Arc::new(Int8Array::from(vec![
+                Some(i8::MIN),
+                Some(0),
+                Some(i8::MAX),
+                None,
+            ])) as arrow_array::ArrayRef,
+        ),
+        (
+            "f32_col",
+            Arc::new(arrow_array::Float32Array::from(vec![
+                Some(-1.5),
+                Some(0.0),
+                Some(42.25),
+                None,
+            ])) as arrow_array::ArrayRef,
+        ),
+        (
+            "non_null_i16",
+            Arc::new(arrow_array::Int16Array::from(vec![-5, 0, 7, 42])) as arrow_array::ArrayRef,
+        ),
+        (
+            "ts_ns",
+            Arc::new(arrow_array::TimestampNanosecondArray::from(vec![
+                Some(-1_500_000_000),
+                Some(0),
+                Some(2_999_999_999),
+                None,
+            ])) as arrow_array::ArrayRef,
+        ),
+    ])?;
+    assert_native_matches(
+        Arc::new(df_expr::TryCastExpr::new(
+            Arc::new(df_expr::Column::new("i8_col", 0)),
+            DataType::Int64,
+        )),
+        batch.clone(),
+    )?;
+    assert_native_matches(
+        Arc::new(df_expr::TryCastExpr::new(
+            Arc::new(df_expr::Column::new("f32_col", 1)),
+            DataType::Float64,
+        )),
+        batch.clone(),
+    )?;
+    assert_native_matches(
+        Arc::new(df_expr::TryCastExpr::new(
+            Arc::new(df_expr::Column::new("i8_col", 0)),
+            DataType::Int8,
+        )),
+        batch.clone(),
+    )?;
+    assert_native_matches(
+        Arc::new(df_expr::TryCastExpr::new(
+            Arc::new(df_expr::Column::new("non_null_i16", 2)),
+            DataType::Int64,
+        )),
+        batch.clone(),
+    )?;
+    assert_native_matches(
+        Arc::new(df_expr::TryCastExpr::new(
+            Arc::new(df_expr::Column::new("ts_ns", 3)),
+            DataType::Int64,
+        )),
+        batch.clone(),
+    )?;
+    assert_native_matches(
+        Arc::new(df_expr::TryCastExpr::new(
+            Arc::new(df_expr::Column::new("ts_ns", 3)),
+            DataType::Timestamp(arrow_schema::TimeUnit::Second, None),
+        )),
+        batch,
+    )
+}
+
+#[test]
+fn test_native_decimal32_decimal64_widening_cast() -> anyhow::Result<()> {
+    let batch = RecordBatch::try_from_iter([
+        (
+            "d32",
+            Arc::new(
+                arrow_array::Decimal32Array::from(vec![Some(-1234), Some(0), Some(5678), None])
+                    .with_precision_and_scale(5, 2)?,
+            ) as arrow_array::ArrayRef,
+        ),
+        (
+            "d64",
+            Arc::new(
+                arrow_array::Decimal64Array::from(vec![Some(-12345), Some(0), Some(67890), None])
+                    .with_precision_and_scale(10, 2)?,
+            ) as arrow_array::ArrayRef,
+        ),
+        (
+            "d32_neg_scale",
+            Arc::new(
+                arrow_array::Decimal32Array::from(vec![Some(-12), Some(0), Some(34), None])
+                    .with_precision_and_scale(5, -2)?,
+            ) as arrow_array::ArrayRef,
+        ),
+        (
+            "d128",
+            Arc::new(
+                arrow_array::Decimal128Array::from(vec![Some(-12345), Some(0), Some(67890), None])
+                    .with_precision_and_scale(12, 2)?,
+            ) as arrow_array::ArrayRef,
+        ),
+    ])?;
+    let schema = batch.schema();
+
+    // Widening casts convert and match DataFusion evaluation.
+    assert_native_matches(
+        Arc::new(df_expr::CastExpr::new(
+            Arc::new(df_expr::Column::new("d32", 0)),
+            DataType::Decimal64(10, 2),
+            None,
+        )),
+        batch.clone(),
+    )?;
+    assert_native_matches(
+        Arc::new(df_expr::CastExpr::new(
+            Arc::new(df_expr::Column::new("d32", 0)),
+            DataType::Decimal64(10, 4),
+            None,
+        )),
+        batch.clone(),
+    )?;
+    assert_native_matches(
+        Arc::new(df_expr::CastExpr::new(
+            Arc::new(df_expr::Column::new("d64", 1)),
+            DataType::Decimal128(20, 2),
+            None,
+        )),
+        batch.clone(),
+    )?;
+    // Negative-scale widening, Decimal128 -> Decimal256, and widening via TryCastExpr.
+    assert_native_matches(
+        Arc::new(df_expr::CastExpr::new(
+            Arc::new(df_expr::Column::new("d32_neg_scale", 2)),
+            DataType::Decimal64(10, 3),
+            None,
+        )),
+        batch.clone(),
+    )?;
+    assert_native_matches(
+        Arc::new(df_expr::CastExpr::new(
+            Arc::new(df_expr::Column::new("d128", 3)),
+            DataType::Decimal256(40, 2),
+            None,
+        )),
+        batch.clone(),
+    )?;
+    assert_native_matches(
+        Arc::new(df_expr::TryCastExpr::new(
+            Arc::new(df_expr::Column::new("d32", 0)),
+            DataType::Decimal64(10, 2),
+        )),
+        batch,
+    )?;
+
+    // Narrowing decimal casts stay in DataFusion.
+    let narrowing: Arc<dyn PhysicalExpr> = Arc::new(df_expr::CastExpr::new(
+        Arc::new(df_expr::Column::new("d64", 1)),
+        DataType::Decimal32(5, 2),
+        None,
+    ));
+    assert!(!converts(&narrowing, &schema)?);
+
+    // Malformed Arrow decimal target precision (> variant max) stays in DataFusion.
+    let malformed: Arc<dyn PhysicalExpr> = Arc::new(df_expr::CastExpr::new(
+        Arc::new(df_expr::Column::new("d32", 0)),
+        DataType::Decimal32(10, 2),
+        None,
+    ));
+    assert!(!converts(&malformed, &schema)?);
+    let malformed_try: Arc<dyn PhysicalExpr> = Arc::new(df_expr::TryCastExpr::new(
+        Arc::new(df_expr::Column::new("d32", 0)),
+        DataType::Decimal64(20, 2),
+    ));
+    assert!(!converts(&malformed_try, &schema)?);
+    Ok(())
 }
 
 #[rstest]
@@ -3574,11 +3916,14 @@ fn eq_zero_body(x: Arc<dyn PhysicalExpr>) -> DFResult<Arc<dyn PhysicalExpr>> {
 }
 
 fn plus_one_body(x: Arc<dyn PhysicalExpr>) -> DFResult<Arc<dyn PhysicalExpr>> {
-    Ok(Arc::new(df_expr::BinaryExpr::new(
-        x,
-        DFOperator::Plus,
-        Arc::new(df_expr::Literal::new(ScalarValue::Int64(Some(1)))),
-    )))
+    Ok(Arc::new(
+        df_expr::BinaryExpr::new(
+            x,
+            DFOperator::Plus,
+            Arc::new(df_expr::Literal::new(ScalarValue::Int64(Some(1)))),
+        )
+        .with_fail_on_overflow(true),
+    ))
 }
 
 /// Builds a lambda body from its parameter.
@@ -3943,11 +4288,14 @@ fn advisory_conversion_default_requires_infallible_evaluation() -> DFResult<()> 
     );
 
     let arithmetic_comparison: Arc<dyn PhysicalExpr> = Arc::new(DFBinaryExpr::new(
-        Arc::new(DFBinaryExpr::new(
-            column,
-            DFOperator::Plus,
-            Arc::new(DFLiteral::new(ScalarValue::Int32(Some(1)))),
-        )),
+        Arc::new(
+            DFBinaryExpr::new(
+                column,
+                DFOperator::Plus,
+                Arc::new(DFLiteral::new(ScalarValue::Int32(Some(1)))),
+            )
+            .with_fail_on_overflow(true),
+        ),
         DFOperator::Eq,
         Arc::new(DFLiteral::new(ScalarValue::Int32(Some(1)))),
     ));
