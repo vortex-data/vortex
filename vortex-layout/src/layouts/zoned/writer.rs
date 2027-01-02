@@ -490,7 +490,7 @@ impl LayoutStrategy for ZonedStrategy {
             let zones_layout = self
                 .stats
                 .write_stream(
-                    ctx.clone(),
+                    ctx.clone().with_child_scope(),
                     Arc::clone(&segment_sink),
                     stats_stream,
                     eof.split_off(),
@@ -889,6 +889,54 @@ mod tests {
             !written.contains(&Sum.id().to_string()),
             "wrote {written:?}"
         );
+        Ok(())
+    }
+
+    /// Records a fixed compression result on its size scope, then writes a flat layout.
+    struct RecordingStrategy {
+        uncompressed: u64,
+        compressed: u64,
+    }
+
+    #[async_trait]
+    impl LayoutStrategy for RecordingStrategy {
+        async fn write_stream(
+            &self,
+            ctx: LayoutWriterContext,
+            segment_sink: SegmentSinkRef,
+            stream: SendableSequentialStream,
+            eof: SequencePointer,
+            session: &VortexSession,
+        ) -> VortexResult<LayoutRef> {
+            ctx.backpressure()
+                .record_ratio(self.uncompressed, self.compressed);
+
+            FlatLayoutStrategy::default()
+                .write_stream(ctx, segment_sink, stream, eof, session)
+                .await
+        }
+    }
+
+    #[test]
+    fn zone_map_does_not_change_the_ratio_of_the_column() -> VortexResult<()> {
+        let ctx = LayoutWriterContext::new(ArrayContext::empty());
+        let size_scope = ctx.backpressure().clone();
+
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(RecordingStrategy {
+                uncompressed: 100,
+                compressed: 50,
+            }),
+            RecordingStrategy {
+                uncompressed: 100,
+                compressed: 1,
+            },
+            zoned(3),
+        );
+        write_with(ctx, strategy, PrimitiveArray::from_iter(0..9).into_array())?;
+
+        let _reservation = size_scope.reserve_pending(1000);
+        assert_eq!(size_scope.estimated_pending_bytes(), 500);
         Ok(())
     }
 
