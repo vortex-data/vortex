@@ -7,10 +7,11 @@
 //! through [`ExecuteArrowExt`], which uses the [`ArrowSession`] of its execution context. Schema and
 //! array imports and dtype exports go through the [`ArrowSession`] itself: importing Arrow
 //! schemas, fields, and data types ([`ArrowSession::from_arrow_schema`],
-//! [`ArrowSession::from_arrow_field`], [`ArrowSession::from_arrow_datatype`]), importing data
-//! ([`ArrowSession::from_arrow_array`], [`ArrowSession::from_arrow_record_batch`]), and exporting
-//! schemas and dtypes ([`ArrowSession::to_arrow_schema`], [`ArrowSession::to_arrow_field`],
-//! [`ArrowSession::to_arrow_datatype`]).
+//! [`ArrowSession::from_arrow_schema_with_meta`], [`ArrowSession::from_arrow_field`],
+//! [`ArrowSession::from_arrow_datatype`]), importing data ([`ArrowSession::from_arrow_array`],
+//! [`ArrowSession::from_arrow_record_batch`]), and exporting schemas and dtypes
+//! ([`ArrowSession::to_arrow_schema`], [`ArrowSession::to_arrow_schema_with_meta`],
+//! [`ArrowSession::to_arrow_field`], [`ArrowSession::to_arrow_datatype`]).
 //!
 //! Scalar datums carry no field metadata. Use [`from_arrow_datum`] and [`ToArrowDatum`] for scalar
 //! conversions that need only the Arrow data type.
@@ -46,6 +47,7 @@ pub use scalar::ToArrowDatum;
 pub use scalar::from_arrow_datum;
 
 mod scan;
+mod schema;
 mod session;
 #[cfg(feature = "_test-harness")]
 pub mod test_harness;
