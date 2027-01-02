@@ -35,32 +35,6 @@ where
         return BitBuffer::new_unset(indices.len());
     }
 
-    // If we don't have a lot of indices, mostly full/empty case is very fast.
-    // This is, for example, the case of comparing a dict to a constant.
-    if bits.len() <= indices.len() * 64 {
-        match bits.true_count() {
-            0 => return BitBuffer::new_unset(indices.len()),
-            count if count == bits.len() => return BitBuffer::new_set(indices.len()),
-            1 => {
-                let target = bits.select(0).vortex_expect("one set bit");
-                return BitBuffer::collect_bool_multiversioned(indices.len(), |i| {
-                    // SAFETY: we're already iterating over every index, a bound
-                    // is excessive
-                    unsafe { indices.get_unchecked(i) }.as_() == target
-                });
-            }
-            count if count == bits.len() - 1 => {
-                let target = first_unset(bits).vortex_expect("one unset bit");
-                return BitBuffer::collect_bool_multiversioned(indices.len(), |i| {
-                    // SAFETY: we're already iterating over every index, a bound
-                    // is excessive
-                    unsafe { indices.get_unchecked(i) }.as_() != target
-                });
-            }
-            _ => {}
-        }
-    }
-
     let Some(validity) = validity else {
         // iterating over indices here for a bounds check is faster than a
         // per-element branch in [] operator.
@@ -72,6 +46,33 @@ where
             min >= I::zero() && max.try_into().is_ok_and(|max| max < bits.len()),
             "take index out of bounds"
         );
+
+        // If we don't have a lot of indices, mostly full/empty case is very fast.
+        // This is, for example, the case of comparing a dict to a constant.
+        if bits.len() <= indices.len() * 64 {
+            match bits.true_count() {
+                0 => return BitBuffer::new_unset(indices.len()),
+                count if count == bits.len() => return BitBuffer::new_set(indices.len()),
+                1 => {
+                    let target = bits.select(0).vortex_expect("one set bit");
+                    return BitBuffer::collect_bool_multiversioned(indices.len(), |i| {
+                        // SAFETY: we're already iterating over every index, a bound
+                        // is excessive
+                        unsafe { indices.get_unchecked(i) }.as_() == target
+                    });
+                }
+                count if count == bits.len() - 1 => {
+                    let target = first_unset(bits).vortex_expect("one unset bit");
+                    return BitBuffer::collect_bool_multiversioned(indices.len(), |i| {
+                        // SAFETY: we're already iterating over every index, a bound
+                        // is excessive
+                        unsafe { indices.get_unchecked(i) }.as_() != target
+                    });
+                }
+                _ => {}
+            }
+        }
+
         return take_all_valid(bits, indices);
     };
 
@@ -113,7 +114,7 @@ fn take_all_valid<I: AsPrimitive<usize>>(bits: BitBufferView<'_>, indices: &[I])
 }
 
 /// Takes the bits at `indices` where `validity` is set. The other indices can hold any value.
-fn take_nullable<I: AsPrimitive<usize>>(
+fn take_nullable<I: AsPrimitive<usize> + TryInto<usize>>(
     bits: BitBufferView<'_>,
     indices: &[I],
     validity: BitBufferView<'_>,
@@ -164,7 +165,7 @@ fn take_with_validity<I>(
     read: impl Fn(usize) -> bool,
 ) -> BitBuffer
 where
-    I: AsPrimitive<usize>,
+    I: AsPrimitive<usize> + TryInto<usize>,
 {
     let total = indices.len();
     let groups = total / 8;
@@ -187,10 +188,18 @@ where
 
         let mut packed = 0u8;
         for bit in 0..8 {
-            // SAFETY: full groups stay within indices
-            let idx = unsafe { indices.get_unchecked(group * 8 + bit) }.as_();
-            let keep = (usize::from(valid >> bit) & 1).wrapping_neg();
-            let masked = idx & keep;
+            let is_valid = ((valid >> bit) & 1) != 0;
+            let masked = if is_valid {
+                // SAFETY: full groups stay within indices
+                if let Ok(idx) = unsafe { *indices.get_unchecked(group * 8 + bit) }.try_into() {
+                    idx
+                } else {
+                    violations += 1;
+                    0
+                }
+            } else {
+                0
+            };
             let clamped = masked.min(max_index);
             violations += usize::from(masked != clamped);
             packed |= (read(clamped) as u8) << bit;
@@ -211,14 +220,19 @@ where
     let mut packed = 0u8;
     for bit in 0..tail {
         let pos = start + bit;
-        // SAFETY: pos stays within indices
-        let idx = unsafe { indices.get_unchecked(pos) }.as_();
         // SAFETY: validity has same length as indices
-        let keep =
-            (unsafe { get_bit_unchecked(ptr, validity_offset + pos) } as usize).wrapping_neg();
-        let masked = idx & keep;
-        assert!(masked <= max_index, "take index out of bounds");
-        packed |= (read(masked) as u8) << bit;
+        let is_valid = unsafe { get_bit_unchecked(ptr, validity_offset + pos) };
+        let idx = if is_valid {
+            // SAFETY: pos stays within indices
+            unsafe { *indices.get_unchecked(pos) }
+                .try_into()
+                .ok()
+                .filter(|&idx| idx <= max_index)
+                .vortex_expect("take index out of bounds")
+        } else {
+            0
+        };
+        packed |= (read(idx) as u8) << bit;
     }
     // SAFETY: out has sufficient capacity
     unsafe { out.push_unchecked(packed) };

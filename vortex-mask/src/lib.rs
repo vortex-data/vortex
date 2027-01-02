@@ -20,10 +20,13 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use itertools::Itertools;
+use num_traits::AsPrimitive;
+use num_traits::Zero;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::BitIterator;
 use vortex_buffer::filter::Selection;
+use vortex_buffer::take_bits;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 
@@ -783,6 +786,71 @@ impl Mask {
         }
 
         Ok(Mask::from_buffer(builder.freeze()))
+    }
+
+    /// Gather boolean values from `self` at the given `indices`, treating positions where
+    /// `validity` is `false` as `false` without reading the corresponding index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `validity.len() != indices.len()`, or if any valid index is out of bounds for
+    /// `self` (`0..self.len()`). On uniform [`Mask::AllTrue`] / [`Mask::AllFalse`] fast paths with
+    /// non-empty `self`, valid-index bounds are checked in debug builds only.
+    pub fn take<I>(&self, indices: &[I], validity: &Mask) -> Self
+    where
+        I: AsPrimitive<usize> + TryInto<usize> + Ord + Zero,
+    {
+        assert_eq!(
+            validity.len(),
+            indices.len(),
+            "validity length {} must match indices length {}",
+            validity.len(),
+            indices.len(),
+        );
+
+        if indices.is_empty() {
+            return Self::AllFalse(0);
+        }
+
+        if validity.all_false() {
+            return Self::AllFalse(indices.len());
+        }
+
+        assert!(!self.is_empty(), "take index out of bounds");
+
+        match (self, validity) {
+            (Self::AllFalse(len), _) => {
+                debug_assert!(
+                    indices.iter().zip(validity.iter()).all(|(&idx, valid)| {
+                        !valid || (idx >= I::zero() && idx.try_into().is_ok_and(|i| i < *len))
+                    }),
+                    "take index out of bounds"
+                );
+                Self::AllFalse(indices.len())
+            }
+            (Self::AllTrue(len), _) => {
+                debug_assert!(
+                    indices.iter().zip(validity.iter()).all(|(&idx, valid)| {
+                        !valid || (idx >= I::zero() && idx.try_into().is_ok_and(|i| i < *len))
+                    }),
+                    "take index out of bounds"
+                );
+                validity.clone()
+            }
+            (Self::Values(values), Self::AllTrue(_)) => {
+                Self::from_buffer(take_bits(values.bit_buffer().as_view(), indices, None))
+            }
+            (Self::Values(values), Self::Values(valid_values)) => {
+                let valid_buf = valid_values.bit_buffer();
+                let taken = take_bits(
+                    values.bit_buffer().as_view(),
+                    indices,
+                    Some(valid_buf.as_view()),
+                );
+                Self::from_buffer(taken & valid_buf)
+            }
+            (_, Self::AllFalse(_)) => unreachable!("handled by validity.all_false() above"),
+        }
     }
 }
 

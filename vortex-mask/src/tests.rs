@@ -666,3 +666,314 @@ fn selection_filters_like_bitmap(
     let filtered = filter_buffer(data, selection, BufferAllocatorRef::static_ref());
     assert_eq!(filtered.as_slice(), expected.as_slice());
 }
+
+#[test]
+fn take_fast_paths() {
+    let indices = [0u32, 2, 1, 0];
+    let all_true = Mask::new_true(4);
+    let all_false = Mask::new_false(4);
+    let mixed_validity = Mask::from_iter([true, false, true, false]);
+
+    assert_eq!(Mask::new_true(3).take(&indices, &all_true), all_true);
+    assert_eq!(Mask::new_true(3).take(&indices, &all_false), all_false);
+    assert_eq!(
+        Mask::new_true(3).take(&indices, &mixed_validity),
+        mixed_validity
+    );
+
+    assert_eq!(Mask::new_false(3).take(&indices, &all_true), all_false);
+    assert_eq!(Mask::new_false(3).take(&indices, &all_false), all_false);
+    assert_eq!(
+        Mask::new_false(3).take(&indices, &mixed_validity),
+        all_false
+    );
+
+    let values = Mask::from_iter([true, false, true]);
+    assert_eq!(values.take(&indices, &all_false), all_false);
+}
+
+#[rstest]
+#[case::sel_0(0)]
+#[case::sel_0_1(1)]
+#[case::sel_50(512)]
+#[case::sel_99_9(1023)]
+#[case::sel_100(1024)]
+fn take_selectivities(#[case] true_count: usize) {
+    let dict_len = 1024usize;
+    let num_rows = 512usize;
+    let values_mask = Mask::from_iter((0..dict_len).map(|i| i < true_count));
+
+    let mut indices = Vec::with_capacity(num_rows);
+    let mut valid_bits = Vec::with_capacity(num_rows);
+    for r in 0..num_rows {
+        let is_valid = r % 5 != 0;
+        valid_bits.push(is_valid);
+        if is_valid {
+            indices.push(u32::try_from((r * 37) % dict_len).unwrap());
+        } else {
+            // Out-of-bounds garbage at invalid positions must be ignored.
+            indices.push(u32::MAX);
+        }
+    }
+
+    // All-valid codes (using in-bounds indices).
+    let valid_indices: Vec<u32> = (0..num_rows)
+        .map(|r| u32::try_from((r * 37) % dict_len).unwrap())
+        .collect();
+    let expected_all_valid: Vec<bool> = valid_indices
+        .iter()
+        .map(|&idx| values_mask.value(idx as usize))
+        .collect();
+    let actual_all_valid = values_mask.take(&valid_indices, &Mask::new_true(num_rows));
+    assert_eq!(actual_all_valid, Mask::from_iter(expected_all_valid));
+
+    // Nullable codes with garbage at invalid positions.
+    let validity = Mask::from_iter(valid_bits.iter().copied());
+    let expected_nullable: Vec<bool> = indices
+        .iter()
+        .zip(valid_bits.iter())
+        .map(|(&idx, &v)| v && values_mask.value(idx as usize))
+        .collect();
+    let actual_nullable = values_mask.take(&indices, &validity);
+    assert_eq!(actual_nullable, Mask::from_iter(expected_nullable));
+}
+
+#[test]
+fn take_all_integer_widths() {
+    let values = Mask::from_iter([true, false, true, true, false, false, true, false]);
+    let validity = Mask::from_iter([true, false, true, true, false, true]);
+    let all_valid = Mask::new_true(6);
+
+    macro_rules! check_width {
+        ($ty:ty, $garbage:expr) => {{
+            let valid_codes: [$ty; 6] = [0, 1, 2, 4, 6, 7];
+            let taken = values.take(&valid_codes, &all_valid);
+            assert_eq!(
+                taken,
+                Mask::from_iter([true, false, true, false, true, false])
+            );
+
+            let nullable_codes: [$ty; 6] = [0, $garbage, 2, 4, $garbage, 6];
+            let taken_nullable = values.take(&nullable_codes, &validity);
+            assert_eq!(
+                taken_nullable,
+                Mask::from_iter([true, false, true, false, false, true])
+            );
+        }};
+    }
+
+    check_width!(u8, u8::MAX);
+    check_width!(u16, u16::MAX);
+    check_width!(u32, u32::MAX);
+    check_width!(u64, u64::MAX);
+    check_width!(i8, -1);
+    check_width!(i16, -1);
+    check_width!(i32, -1);
+    check_width!(i64, -1);
+}
+
+#[test]
+fn take_empty_inputs() {
+    let empty_indices: [u32; 0] = [];
+    let empty_mask = Mask::new_false(0);
+    assert_eq!(
+        Mask::new_true(5).take(&empty_indices, &empty_mask),
+        empty_mask
+    );
+    assert_eq!(
+        Mask::new_false(0).take(&empty_indices, &empty_mask),
+        empty_mask
+    );
+
+    // Empty source mask with all-false validity never reads indices.
+    let all_false = Mask::new_false(3);
+    assert_eq!(
+        Mask::new_false(0).take(&[10u32, 20, 30], &all_false),
+        all_false
+    );
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn take_out_of_bounds_all_valid_panics() {
+    let values = Mask::from_iter([true, false, true, false]);
+    drop(values.take(&[0u32, 4], &Mask::new_true(2)));
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn take_out_of_bounds_nullable_valid_panics() {
+    let values = Mask::from_iter([true, false, true, false]);
+    let validity = Mask::from_iter([false, true]);
+    drop(values.take(&[99u32, 4], &validity));
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn take_negative_signed_index_panics() {
+    let values = Mask::from_iter([true, false, true, false]);
+    drop(values.take(&[0i32, -1], &Mask::new_true(2)));
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn take_from_empty_mask_with_valid_index_panics() {
+    drop(Mask::new_true(0).take(&[0u32], &Mask::new_true(1)));
+}
+
+#[test]
+#[should_panic(expected = "validity length")]
+fn take_mismatched_validity_len_panics() {
+    let values = Mask::from_iter([true, false, true, false]);
+    drop(values.take(&[0u32, 1], &Mask::new_true(3)));
+}
+
+#[test]
+fn take_sliced_non_zero_bit_offsets() {
+    let base_values = Mask::from_iter((0..128).map(|i| i % 3 == 0));
+    let sliced_values = base_values.slice(13..97);
+
+    let base_validity = Mask::from_iter((0..128).map(|i| i % 4 != 0));
+    let sliced_validity = base_validity.slice(17..81);
+
+    let mut indices = Vec::with_capacity(sliced_validity.len());
+    for i in 0..sliced_validity.len() {
+        if sliced_validity.value(i) {
+            indices.push(u32::try_from((i * 11) % sliced_values.len()).unwrap());
+        } else {
+            indices.push(u32::MAX);
+        }
+    }
+
+    let expected = Mask::from_iter(
+        indices
+            .iter()
+            .zip(sliced_validity.iter())
+            .map(|(&idx, valid)| valid && sliced_values.value(idx as usize)),
+    );
+    assert_eq!(sliced_values.take(&indices, &sliced_validity), expected);
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn take_single_set_bit_oob_panics() {
+    let values = Mask::from_iter([false, true, false, false]);
+    drop(values.take(&[0u32, 999], &Mask::new_true(2)));
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn take_single_unset_bit_oob_panics() {
+    let values = Mask::from_iter([false, true, true, true]);
+    drop(values.take(&[0u32, 999], &Mask::new_true(2)));
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn take_negative_i16_large_mask_panics() {
+    let values = Mask::from_iter((0..70_000).map(|i| i % 2 == 0));
+    let mut indices = [0i16; 16];
+    indices[5] = -1;
+    let validity = Mask::from_iter((0..16).map(|i| i != 0));
+    drop(values.take(&indices, &validity));
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn take_negative_index_nullable_panics() {
+    let values = Mask::from_iter([true, false, true, false]);
+    let validity = Mask::from_iter([false, true]);
+    drop(values.take(&[-99i32, -1], &validity));
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn take_wide_u128_nullable_panics() {
+    let values = Mask::from_iter([true, false, true, false]);
+    let validity = Mask::from_iter([false, true]);
+    drop(values.take(&[999u128, 1u128 << 64], &validity));
+}
+
+#[test]
+fn take_custom_four_byte_unaligned_index() {
+    use std::ops::Add;
+
+    use num_traits::AsPrimitive;
+    use num_traits::Zero;
+
+    // A 4-byte, alignment-1 index type with big-endian storage so reinterpreting its bytes
+    // as `&[u32]` would both be misaligned (UB) and read the wrong numeric values.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+    struct UnalignedBeIndex([u8; 4]);
+
+    impl UnalignedBeIndex {
+        fn new(value: u32) -> Self {
+            Self(value.to_be_bytes())
+        }
+
+        fn get(self) -> usize {
+            u32::from_be_bytes(self.0) as usize
+        }
+    }
+
+    impl Add for UnalignedBeIndex {
+        type Output = Self;
+
+        fn add(self, rhs: Self) -> Self::Output {
+            Self::new(u32::from_be_bytes(self.0).wrapping_add(u32::from_be_bytes(rhs.0)))
+        }
+    }
+
+    impl Zero for UnalignedBeIndex {
+        fn zero() -> Self {
+            Self([0; 4])
+        }
+
+        fn is_zero(&self) -> bool {
+            self.0 == [0; 4]
+        }
+    }
+
+    impl AsPrimitive<usize> for UnalignedBeIndex {
+        fn as_(self) -> usize {
+            self.get()
+        }
+    }
+
+    impl From<UnalignedBeIndex> for usize {
+        fn from(value: UnalignedBeIndex) -> Self {
+            value.get()
+        }
+    }
+
+    assert_eq!(size_of::<UnalignedBeIndex>(), 4);
+    assert_eq!(align_of::<UnalignedBeIndex>(), 1);
+
+    let values = Mask::from_iter((0..64).map(|i| i % 3 == 0));
+    // Allocate a misaligned starting offset inside a byte-backed buffer.
+    let mut storage = [UnalignedBeIndex::zero(); 21];
+    let indices = &mut storage[1..20];
+    for (i, slot) in indices.iter_mut().enumerate() {
+        *slot = UnalignedBeIndex::new(u32::try_from((i * 5) % 64).unwrap());
+    }
+
+    let expected_all_valid = Mask::from_iter(indices.iter().map(|idx| values.value(idx.get())));
+    assert_eq!(
+        values.take(indices, &Mask::new_true(indices.len())),
+        expected_all_valid
+    );
+
+    let validity = Mask::from_iter((0..indices.len()).map(|i| i % 4 != 0));
+    for (i, slot) in indices.iter_mut().enumerate() {
+        if !validity.value(i) {
+            *slot = UnalignedBeIndex::new(u32::MAX);
+        }
+    }
+    let expected_nullable = Mask::from_iter(
+        indices
+            .iter()
+            .zip(validity.iter())
+            .map(|(idx, valid)| valid && values.value(idx.get())),
+    );
+    assert_eq!(values.take(indices, &validity), expected_nullable);
+}
