@@ -419,22 +419,24 @@ fn reuses_complete_fields_when_adding_and_dropping_siblings() -> VortexResult<()
     Ok(())
 }
 
+fn dictionary(names: &[&str]) -> Vec<u8> {
+    let mut builder = VariantBuilder::new().with_field_names(names.iter().copied());
+    builder.append_value(PqVariant::Null);
+    builder.finish().0
+}
+
+fn string_field<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> VortexResult<StructArray> {
+    let values = VarBinViewArray::from_iter_nullable_str(values);
+    StructArray::try_from_iter([("typed_value", values)])
+}
+
 #[test]
 fn constant_metadata_preserves_projection_and_row_specific_names() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let dictionary = |names: &[&str]| {
-        let mut builder = VariantBuilder::new().with_field_names(names.iter().copied());
-        builder.append_value(PqVariant::Null);
-        builder.finish().0
-    };
     let x_only = dictionary(&["x"]);
     let both = dictionary(&["x", "y"]);
-    let field = |values| {
-        let values = VarBinViewArray::from_iter_nullable_str(values);
-        StructArray::try_from_iter([("typed_value", values)])
-    };
-    let x = field([Some("a"), Some("b")])?;
-    let y = field([None, Some("c")])?;
+    let x = string_field([Some("a"), Some("b")])?;
+    let y = string_field([None, Some("c")])?;
     let projected = StructArray::try_from_iter([("x", x.clone())])?;
     let typed = StructArray::try_from_iter([("x", x), ("y", y)])?.into_array();
 
@@ -457,6 +459,82 @@ fn constant_metadata_preserves_projection_and_row_specific_names() -> VortexResu
         assert_arrays_eq!(actual, projected, &mut ctx);
         let expected = VarBinViewArray::from_iter_bin([bytes, &both]);
         assert_arrays_eq!(result.metadata(), expected, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn interleaved_dictionaries_check_names_on_first_use_per_dictionary() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let x = dictionary(&["x"]);
+    let y = dictionary(&["y"]);
+    let both = dictionary(&["x", "y"]);
+    let metadata = VarBinViewArray::from_iter_bin([&x, &y, &x, &y, &x]).into_array();
+    for extra in [None, Some("new")] {
+        let typed = StructArray::try_from_iter([
+            ("x", string_field([Some("a"), None, Some("b"), None, Some("c")])?),
+            ("y", string_field([None, Some("d"), extra, Some("e"), None])?),
+        ])?;
+        let input = ParquetVariant::try_new(
+            Validity::NonNullable,
+            metadata.clone(),
+            None,
+            Some(typed.into_array()),
+        )?;
+        // Seeing y on row 1 says nothing about row 2's dictionary. Only row 2
+        // may need a new slot, even though rows 0 and 4 use the same bytes.
+        let result = prepare_unshredding(input.as_view(), Some(&["x".into()]), &mut ctx)?;
+        let middle = if extra.is_some() { &both } else { &x };
+        let expected = VarBinViewArray::from_iter_bin([&x, &y, middle, &y, &x]);
+        assert_arrays_eq!(result.metadata(), expected, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn extends_the_first_dictionary_beyond_the_cache() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut dictionaries: Vec<_> = (0..u64::BITS)
+        .map(|i| dictionary(&[&format!("key{i}"), "z"]))
+        .collect();
+    dictionaries.push(dictionary(&["x"]));
+    let metadata = VarBinViewArray::from_iter_bin(&dictionaries);
+    let field = string_field(std::iter::repeat_n(Some("v"), dictionaries.len()))?;
+    let typed = StructArray::try_from_iter([("z", field)])?;
+    let input = ParquetVariant::try_new(
+        Validity::NonNullable,
+        metadata.into_array(),
+        None,
+        Some(typed.into_array()),
+    )?;
+    let result = prepare_unshredding(input.as_view(), None, &mut ctx)?;
+    dictionaries[u64::BITS as usize] = dictionary(&["x", "z"]);
+    let expected = VarBinViewArray::from_iter_bin(dictionaries);
+    assert_arrays_eq!(result.metadata(), expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn validates_metadata_only_on_valid_rows_even_without_present_fields() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let invalid = vec![17, 1, 0, 1, 0xff];
+    let metadata = VarBinViewArray::from_iter_bin([dictionary(&["x"]), invalid]).into_array();
+    let field = string_field([Some("a"), None])?;
+    let typed = StructArray::try_from_iter([("x", field)])?.into_array();
+    for valid in [false, true] {
+        let input = ParquetVariant::try_new(
+            Validity::from_iter([true, valid]),
+            metadata.clone(),
+            None,
+            Some(typed.clone()),
+        )?;
+        let result = prepare_unshredding(input.as_view(), None, &mut ctx);
+        if valid {
+            assert!(result.is_err());
+        } else {
+            let prepared = result?;
+            assert_arrays_eq!(prepared.metadata(), metadata, &mut ctx);
+        }
     }
     Ok(())
 }

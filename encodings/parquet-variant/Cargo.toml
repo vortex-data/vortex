@@ -33,6 +33,7 @@ vortex-json = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 vortex-temporal = { workspace = true }
+vortex-utils = { workspace = true }
 
 [dev-dependencies]
 arrow-buffer = { workspace = true }
