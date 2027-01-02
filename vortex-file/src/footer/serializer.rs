@@ -28,6 +28,7 @@ use crate::footer::file_layout::FooterFlatBufferWriter;
 use crate::footer::postscript::Postscript;
 use crate::footer::postscript::PostscriptMetadata;
 use crate::footer::postscript::PostscriptSegment;
+use crate::footer::schema::SchemaMetaFlatBuffer;
 
 /// Serializes a [`Footer`] into footer buffers and the trailing postscript/EOF marker.
 pub struct FooterSerializer {
@@ -70,15 +71,22 @@ impl FooterSerializer {
         self
     }
 
-    /// Exclude the DType from the serialized footer.
-    /// If excluded, the reader must be provided the DType from an external source.
+    /// Exclude the [`DType`](vortex_array::dtype::DType) and any attached `Postscript.schema` from
+    /// the serialized footer.
+    ///
+    /// Because `SchemaMeta` is positional relative to the file
+    /// [`DType`](vortex_array::dtype::DType), readers must be provided the
+    /// [`DType`](vortex_array::dtype::DType) or [`Schema`](vortex_array::dtype::Schema) from an
+    /// external source.
     pub fn exclude_dtype(mut self) -> Self {
         self.exclude_dtype = true;
         self
     }
 
-    /// Whether to exclude the DType from the serialized footer.
-    /// If excluded, the reader must be provided the DType from an external source.
+    /// Configure whether to exclude the [`DType`](vortex_array::dtype::DType) and any attached
+    /// `Postscript.schema` from the serialized footer.
+    ///
+    /// See [`Self::exclude_dtype`] for reader requirements when enabled.
     pub fn with_exclude_dtype(mut self, exclude_dtype: bool) -> Self {
         self.exclude_dtype = exclude_dtype;
         self
@@ -140,6 +148,21 @@ impl FooterSerializer {
             Some(dtype_segment)
         };
 
+        let schema_segment = if self.exclude_dtype {
+            None
+        } else {
+            self.footer
+                .schema()
+                .root_meta()
+                .map(|root_meta| {
+                    let (buffer, segment) =
+                        write_flatbuffer(&mut self.offset, &SchemaMetaFlatBuffer(root_meta))?;
+                    buffers.push(buffer);
+                    VortexResult::Ok(segment)
+                })
+                .transpose()?
+        };
+
         // TODO(ngates): we should separate the read/write side of Context since the write side
         //  doesn't need to look anything up in the registry.
         let layout_ctx = self.layout_ctx.clone();
@@ -180,7 +203,7 @@ impl FooterSerializer {
             statistics: statistics_segment,
             footer: footer_segment,
             metadata: metadata_segments,
-            schema: None,
+            schema: schema_segment,
         };
         let postscript_buffer = postscript.write_flatbuffer_bytes()?;
         if postscript_buffer.len() > MAX_POSTSCRIPT_SIZE as usize {
