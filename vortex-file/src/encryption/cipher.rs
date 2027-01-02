@@ -39,12 +39,16 @@ type Aes192Gcm = AesGcm<Aes192, U12>;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SegmentRole<'a> {
     /// A segment of the segment map, by index.
+    #[allow(
+        dead_code,
+        reason = "Connected by the next encryption stack change in #12788"
+    )]
     Data(u32),
     DType,
     Layout,
     Statistics,
     /// The footer, bound to the postscript entries it cannot authenticate otherwise, as encoded by
-    /// `postscript_binding`.
+    /// [`postscript_binding`](crate::footer::postscript::postscript_binding).
     Footer(&'a [u8]),
     /// A user-defined metadata segment, by key.
     Metadata(&'a str),

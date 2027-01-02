@@ -396,6 +396,7 @@ impl VortexOpenOptions {
                     deserializer.prefix_data(more_data);
                 }
                 DeserializeStep::NeedFileSize => unreachable!("We passed file_size above"),
+                DeserializeStep::NeedKeys => deserializer.resolve_keys().await,
                 DeserializeStep::Done(footer) => break Ok::<_, VortexError>(footer),
             }
         }?;

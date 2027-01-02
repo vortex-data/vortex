@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod cache;
+#[allow(
+    dead_code,
+    reason = "Connected by the next encryption stack change in #12788"
+)]
+mod decrypt;
 pub(crate) mod writer;
 
 pub use cache::*;
