@@ -474,6 +474,19 @@ impl BitBuffer {
         BitBuffer::new_with_offset(buffer, len, bit_offset)
     }
 
+    /// Detaches the underlying byte buffer if it retains more backing slack than alignment
+    /// padding or 25% of the visible byte span.
+    ///
+    /// Returns an empty unbacked buffer when `self.is_empty()`, and leaves tightly backed buffers
+    /// unchanged.
+    pub fn detach_if_oversized(self) -> Self {
+        if self.is_empty() {
+            return Self::empty();
+        }
+        let (offset, len, buffer) = self.shrink_offset().into_inner();
+        BitBuffer::new_with_offset(buffer.detach_if_oversized(), len, offset)
+    }
+
     /// Access chunks of the buffer aligned to 8 byte boundary as [prefix, \<full chunks\>, suffix]
     #[inline]
     pub fn unaligned_chunks(&self) -> UnalignedBitChunk<'_> {
@@ -883,6 +896,7 @@ mod tests {
     use rstest::rstest;
     use vortex_error::VortexResult;
 
+    use crate::Alignment;
     use crate::ByteBuffer;
     use crate::bit::BitBuffer;
     use crate::buffer;
@@ -1403,6 +1417,49 @@ mod tests {
         assert_eq!(shrunk.offset(), offset % 8);
         assert_eq!(shrunk.inner().len(), (offset % 8 + len).div_ceil(8));
         assert_eq!(shrunk.iter().collect::<Vec<_>>(), bits);
+    }
+
+    #[test]
+    fn test_bitbuffer_detach_if_oversized() {
+        let bits = random_bits(16_384, 42);
+        let full = BitBuffer::from_iter(bits.iter().copied());
+        let full_cap = full.inner().backing_capacity();
+        assert!(full_cap >= 2048);
+
+        // Non-byte-aligned small slice detaches both leading and trailing backing.
+        let small = full.slice(5003..5020);
+        let small_ptr = small.inner().as_ptr();
+        let detached = small.detach_if_oversized();
+        assert_ne!(detached.inner().as_ptr(), small_ptr);
+        assert_eq!(detached.offset(), 3);
+        assert_eq!(detached.len(), 17);
+        assert_eq!(detached.inner().len(), 3);
+        assert!(detached.inner().backing_capacity() <= 3 + Alignment::DEFAULT_ALIGNMENT.as_usize());
+        assert_eq!(detached.iter().collect::<Vec<_>>(), bits[5003..5020]);
+
+        // Byte-aligned prefix slice still drops trailing slack.
+        let prefix = full.slice(0..17);
+        let detached_prefix = prefix.detach_if_oversized();
+        assert!(
+            detached_prefix.inner().backing_capacity()
+                <= 3 + Alignment::DEFAULT_ALIGNMENT.as_usize()
+        );
+        assert_eq!(detached_prefix.iter().collect::<Vec<_>>(), bits[0..17]);
+
+        // Tight bit buffer is kept zero-copy.
+        let tight = full.slice(0..15_000);
+        let tight_ptr = tight.inner().as_ptr();
+        let kept = tight.detach_if_oversized();
+        assert_eq!(kept.inner().as_ptr(), tight_ptr);
+        assert_eq!(kept.iter().collect::<Vec<_>>(), bits[0..15_000]);
+
+        // Empty slices (aligned or unaligned) return an empty unbacked BitBuffer.
+        for range in [0..0, 5003..5003] {
+            let empty = full.slice(range).detach_if_oversized();
+            assert!(empty.is_empty());
+            assert_eq!(empty.offset(), 0);
+            assert_eq!(empty.inner().backing_capacity(), 0);
+        }
     }
 
     #[cfg(feature = "serde")]

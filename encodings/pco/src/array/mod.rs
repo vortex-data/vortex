@@ -670,6 +670,7 @@ impl PcoData {
         Ok(decompressed_values
             .freeze()
             .slice(value_offset..value_stop)
+            .detach_if_oversized()
             .into_byte_buffer())
     }
 
@@ -752,6 +753,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::validity::Validity;
+    use vortex_buffer::Alignment;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -952,6 +954,24 @@ mod tests {
             "Pco contains values for an all-null array",
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_sliced_decompress_releases_page_buffer() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::from_iter(0..4096_i64);
+        let pco = Pco::from_primitive(values.as_view(), 0, values.len(), &mut ctx)?;
+        let rows = 1000..1005;
+        let decoded = pco
+            .into_array()
+            .slice(rows.clone())?
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        assert_arrays_eq!(decoded, values.into_array().slice(rows.clone())?, &mut ctx);
+        assert!(
+            decoded.buffer_handle().as_host().backing_capacity()
+                <= rows.len() * size_of::<i64>() + Alignment::DEFAULT_ALIGNMENT.as_usize()
+        );
         Ok(())
     }
 }

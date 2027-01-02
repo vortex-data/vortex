@@ -9,8 +9,10 @@ use hegel::generators as gs;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
@@ -304,5 +306,40 @@ fn overlapping_bins_fall_back_and_match_decoded_values() -> VortexResult<()> {
             assert_arrays_eq!(actual, expected, &mut ctx);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn compare_sliced_boundary_releases_block_bitmap() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let input = PrimitiveArray::from_iter((0..16_384_usize).map(|i| match i % 4 {
+        0 => 0u32,
+        1 => 4,
+        2 => 16,
+        _ => 64,
+    }));
+    let opts = ByteOptions::op_pha().with_block_size(16_384);
+    let encoded = Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx)?;
+    let rows = 5_003..5_019;
+    let sliced = Binned::slice(encoded.as_view(), rows.clone())?.vortex_expect("Binned slice");
+    let view = sliced.as_opt::<Binned>().vortex_expect("Binned slice");
+
+    // 4 is a power-of-2 bin boundary, so Lt(4) takes the single-predicate path.
+    let rhs = ConstantArray::new(Scalar::from(4u32), sliced.len()).into_array();
+    let actual = Binned::compare(view, &rhs, CompareOperator::Lt, &mut ctx)?
+        .vortex_expect("Binned compare pushes down");
+    let expected = input.as_array().slice(rows)?.compare(
+        rhs,
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+    )?;
+    assert_arrays_eq!(actual, expected, &mut ctx);
+
+    let bool_array = actual.execute::<BoolArray>(&mut ctx)?;
+    let bits = bool_array.to_bit_buffer();
+    assert!(
+        bits.inner().backing_capacity()
+            <= (bits.offset() + bits.len()).div_ceil(8) + Alignment::DEFAULT_ALIGNMENT.as_usize()
+    );
     Ok(())
 }

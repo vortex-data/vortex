@@ -31,6 +31,7 @@ use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::validity::Validity;
+use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
@@ -608,5 +609,22 @@ fn delta_bitpacked_misaligned_unfused() -> VortexResult<()> {
     .into_array();
     assert!(!fused(&array));
     assert_arrays_eq!(array, source, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_delta_sliced_decompress_releases_chunk_buffer() -> VortexResult<()> {
+    let mut ctx = session().create_execution_ctx();
+    let source = PrimitiveArray::from_iter(0..2048_i64);
+    let delta = Delta::try_from_primitive_array(&source, &mut ctx)?;
+    let rows = 500..504;
+    let sliced = delta.into_array().slice(rows.clone())?.optimize_ctx(&ctx)?;
+    assert_eq!(sliced.as_::<Delta>().offset(), 500);
+    let decoded = sliced.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_arrays_eq!(decoded, source.into_array().slice(rows.clone())?, &mut ctx);
+    assert!(
+        decoded.buffer_handle().as_host().backing_capacity()
+            <= rows.len() * size_of::<i64>() + Alignment::DEFAULT_ALIGNMENT.as_usize()
+    );
     Ok(())
 }

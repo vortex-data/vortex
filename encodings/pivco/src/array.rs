@@ -815,11 +815,10 @@ impl PivcoData {
             return Ok(Some(BitBuffer::new(ByteBuffer::empty(), 0)));
         }
         let bits = self.with_view(|view| view.evaluate_predicate(pred).map_err(map_pivco_err))?;
-        Ok(Some(BitBuffer::new_with_offset(
-            ByteBuffer::from(bits),
-            len,
-            self.offset,
-        )))
+        Ok(Some(
+            BitBuffer::new_with_offset(ByteBuffer::from(bits), len, self.offset)
+                .detach_if_oversized(),
+        ))
     }
 }
 
