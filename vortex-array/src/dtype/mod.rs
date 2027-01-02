@@ -31,6 +31,7 @@ mod map;
 mod native_dtype;
 mod nullability;
 mod ptype;
+mod schema;
 pub mod serde;
 pub mod session;
 mod struct_;
@@ -203,6 +204,8 @@ pub use half;
 pub use map::*;
 pub use nullability::*;
 pub use ptype::*;
+pub use schema::FieldMeta;
+pub use schema::Schema;
 pub use struct_::*;
 pub use union::*;
 
