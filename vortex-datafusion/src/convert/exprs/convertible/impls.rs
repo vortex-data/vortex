@@ -119,6 +119,7 @@ macro_rules! built_in_rules {
             ConvertLambdaVariable,
             ConvertLiteral,
             ConvertCast,
+            ConvertTryCast,
             ConvertNot,
             ConvertIsNull,
             ConvertIsNotNull,
@@ -245,6 +246,20 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
         }
 
         if !supported_data_types(&left_type) || !supported_data_types(&right_type) {
+            return Ok(None);
+        }
+
+        // Vortex numeric arithmetic always checks for integer overflow. DataFusion's `+`, `-`,
+        // and `*` wrap on integer overflow unless `fail_on_overflow` is enabled; decline
+        // wrapping integer arithmetic so DataFusion evaluates it with wrapping semantics.
+        if matches!(
+            operator,
+            BinaryOperator::Numeric(
+                NumericOperator::Add | NumericOperator::Sub | NumericOperator::Mul
+            )
+        ) && (is_integer_data_type(&left_type) || is_integer_data_type(&right_type))
+            && !binary_fails_on_overflow(expr)
+        {
             return Ok(None);
         }
 
@@ -511,25 +526,76 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertCast {
     }
 
     fn construct_fixed(self, [child]: [Expression; 1], ctx: &Ctx) -> DFResult<Option<Expression>> {
-        let Self { pushdown, dtype } = self;
-        let Some(child_dtype) = ctx.node_dtype(&child)? else {
+        construct_cast(self.pushdown, self.dtype, child, ctx)
+    }
+}
+
+/// Convert a provably infallible DataFusion `TRY_CAST`.
+///
+/// When a cast cannot fail on any input value, `TRY_CAST` is semantically identical to `CAST`.
+/// Fallible `TRY_CAST` expressions stay in DataFusion.
+pub struct ConvertTryCast {
+    pushdown: CastPushdown,
+    dtype: DType,
+}
+
+impl<'a> ConvertibleFixedArity<'a> for ConvertTryCast {
+    type DF = df_expr::TryCastExpr;
+    type Children = [Expression; 1];
+
+    fn convert_fixed(
+        expr: &'a df_expr::TryCastExpr,
+        ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
+        let source = expr.expr().data_type(ctx.schema)?;
+        let target = expr.cast_type();
+        // `LargeList -> List` can fail with offset overflow when total elements exceed `i32::MAX`.
+        if narrows_list_offsets(&source, target) {
+            return Ok(None);
+        }
+        let Some(pushdown) = classify_infallible_cast(&source, target) else {
             return Ok(None);
         };
-        let dtype_already_matches = child_dtype.eq_ignore_nullability(&dtype);
-        match pushdown {
-            // Matching Arrow types do not imply matching Vortex dtypes, e.g. for extensions.
-            CastPushdown::Drop if dtype_already_matches => Ok(Some(child)),
-            CastPushdown::Drop => Ok(None),
-            CastPushdown::Keep => {
-                let either_is_extension = child_dtype.is_extension() || dtype.is_extension();
-                // Matching storage types do not imply matching extension semantics.
-                if either_is_extension && !dtype_already_matches {
-                    return Ok(None);
-                }
-                Ok(Some(cast(child, dtype)))
+        let return_field = expr.return_field(ctx.schema)?;
+        let Some(dtype) = ctx.arrow_dtype(return_field.as_ref())? else {
+            return Ok(None);
+        };
+        let dtype = dtype.with_nullability(Nullability::from(expr.nullable(ctx.schema)?));
+        Ok(Some((
+            vec![Child::new(expr.expr())],
+            Self { pushdown, dtype },
+        )))
+    }
+
+    fn construct_fixed(self, [child]: [Expression; 1], ctx: &Ctx) -> DFResult<Option<Expression>> {
+        construct_cast(self.pushdown, self.dtype, child, ctx)
+    }
+}
+
+fn construct_cast(
+    pushdown: CastPushdown,
+    dtype: DType,
+    child: Expression,
+    ctx: &Ctx,
+) -> DFResult<Option<Expression>> {
+    let Some(child_dtype) = ctx.node_dtype(&child)? else {
+        return Ok(None);
+    };
+    let dtype_already_matches = child_dtype.eq_ignore_nullability(&dtype);
+    match pushdown {
+        // Matching Arrow types do not imply matching Vortex dtypes, e.g. for extensions.
+        CastPushdown::Drop if dtype_already_matches => Ok(Some(child)),
+        CastPushdown::Drop => Ok(None),
+        CastPushdown::Keep => {
+            let either_is_extension = child_dtype.is_extension() || dtype.is_extension();
+            // Matching storage types do not imply matching extension semantics.
+            if either_is_extension && !dtype_already_matches {
+                return Ok(None);
             }
-            CastPushdown::FromTimestamp => Ok(convert_timestamp_cast(child, &child_dtype, &dtype)),
+            Ok(Some(cast(child, dtype)))
         }
+        CastPushdown::FromTimestamp => Ok(convert_timestamp_cast(child, &child_dtype, &dtype)),
     }
 }
 
@@ -540,15 +606,18 @@ fn classify_cast(cast: &df_expr::CastExpr, schema: &Schema) -> DFResult<Option<C
         return Ok(None);
     }
     let source = cast.expr().data_type(schema)?;
-    let target = cast.cast_type();
+    Ok(classify_infallible_cast(&source, cast.cast_type()))
+}
+
+fn classify_infallible_cast(source: &DataType, target: &DataType) -> Option<CastPushdown> {
     // A timestamp cast to the same type takes `classify_cast_types`, which drops it.
     if matches!(source, DataType::Timestamp(..))
         && matches!(target, DataType::Int64 | DataType::Timestamp(..))
-        && source != *target
+        && source != target
     {
-        return Ok(Some(CastPushdown::FromTimestamp));
+        return Some(CastPushdown::FromTimestamp);
     }
-    Ok(classify_cast_types(&source, target))
+    classify_cast_types(source, target)
 }
 
 fn classify_cast_types(source: &DataType, target: &DataType) -> Option<CastPushdown> {
@@ -585,6 +654,17 @@ fn classify_cast_types(source: &DataType, target: &DataType) -> Option<CastPushd
         // Arrow and Vortex both convert with `as f64`: integers round to nearest and never fail,
         // booleans become 1.0 or 0.0.
         (Boolean | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64, Float64) => {
+            CastPushdown::Keep
+        }
+        // Increasing scale without reducing integer digits keeps every decimal value in range.
+        (
+            Decimal32(p1, s1) | Decimal64(p1, s1) | Decimal128(p1, s1) | Decimal256(p1, s1),
+            Decimal32(p2, s2) | Decimal64(p2, s2) | Decimal128(p2, s2) | Decimal256(p2, s2),
+        ) if is_valid_arrow_decimal_precision(source)
+            && is_valid_arrow_decimal_precision(target)
+            && s2 >= s1
+            && i16::from(*p2) - i16::from(*s2) >= i16::from(*p1) - i16::from(*s1) =>
+        {
             CastPushdown::Keep
         }
         // A list cast casts each element. Vortex has no `FixedSizeList` to `List` cast.
@@ -1481,6 +1561,44 @@ fn escape_like(literal: &str) -> String {
 
 fn is_string(expr: &Expression, ctx: &Ctx) -> DFResult<bool> {
     Ok(ctx.node_dtype(expr)?.is_some_and(|dtype| dtype.is_utf8()))
+}
+
+fn is_integer_data_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Dictionary(_, values) => is_integer_data_type(values),
+        DataType::RunEndEncoded(_, values) => is_integer_data_type(values.data_type()),
+        other => other.is_integer(),
+    }
+}
+
+fn is_valid_arrow_decimal_precision(dt: &DataType) -> bool {
+    let (p, s, max_p) = match dt {
+        DataType::Decimal32(p, s) => (*p, *s, arrow_schema::DECIMAL32_MAX_PRECISION),
+        DataType::Decimal64(p, s) => (*p, *s, arrow_schema::DECIMAL64_MAX_PRECISION),
+        DataType::Decimal128(p, s) => (*p, *s, arrow_schema::DECIMAL128_MAX_PRECISION),
+        DataType::Decimal256(p, s) => (*p, *s, arrow_schema::DECIMAL256_MAX_PRECISION),
+        _ => return false,
+    };
+    (1..=max_p).contains(&p) && i16::from(s) <= i16::from(p)
+}
+
+fn narrows_list_offsets(source: &DataType, target: &DataType) -> bool {
+    match (source, target) {
+        (DataType::LargeList(_), DataType::List(_)) => true,
+        (
+            DataType::List(from) | DataType::LargeList(from),
+            DataType::List(to) | DataType::LargeList(to),
+        ) => narrows_list_offsets(from.data_type(), to.data_type()),
+        _ => false,
+    }
+}
+
+/// Returns whether DataFusion's `BinaryExpr` has `fail_on_overflow` enabled.
+///
+/// `BinaryExpr::fail_on_overflow` is private in `datafusion-physical-expr`, but `PartialEq`
+/// compares it and `with_fail_on_overflow` sets it.
+fn binary_fails_on_overflow(expr: &df_expr::BinaryExpr) -> bool {
+    expr.clone().with_fail_on_overflow(true) == *expr
 }
 
 pub(in crate::convert::exprs) fn try_operator_from_df(
