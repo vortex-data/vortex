@@ -103,6 +103,11 @@
 //! when it needs more bytes or a file size, and returns [`Footer`] once all required footer segments
 //! are available. [`VortexOpenOptions`] drives this state machine for ordinary file opens.
 
+#[allow(
+    dead_code,
+    reason = "Connected by the next encryption stack change in #12787"
+)]
+pub mod encryption;
 mod file;
 pub mod flatbuffers;
 mod footer;
