@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::borrow::Cow;
+
 use async_trait::async_trait;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::Schema;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::Precision;
 use vortex_array::stats::StatsSet;
@@ -33,6 +36,10 @@ impl FileDataSource {
 impl DataSource for FileDataSource {
     fn dtype(&self) -> &DType {
         self.source.dtype()
+    }
+
+    fn schema(&self) -> Cow<'_, Schema> {
+        self.source.schema()
     }
 
     fn row_count(&self) -> Precision<u64> {

@@ -25,6 +25,7 @@
 //! - **Error resilience**: Skip failed sources instead of aborting the entire scan.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -38,6 +39,7 @@ use itertools::Itertools;
 use tracing::Instrument;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::Schema;
 use vortex_array::stats::Precision;
 use vortex_array::stats::StatsSet;
 use vortex_array::stream::ArrayStreamAdapter;
@@ -46,6 +48,7 @@ use vortex_array::stream::SendableArrayStream;
 use vortex_error::SharedVortexResult;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
 use vortex_io::session::RuntimeSessionExt;
@@ -91,7 +94,7 @@ pub trait LayoutReaderFactory: 'static + Send + Sync {
 /// completion order or earlier children pruned via `Ok(None)`.
 #[derive(Clone)]
 pub struct MultiLayoutDataSource {
-    dtype: DType,
+    schema: Schema,
     session: VortexSession,
     children: Arc<[MultiLayoutChild]>,
     concurrency: usize,
@@ -133,7 +136,7 @@ impl MultiLayoutDataSource {
         byte_sizes: Vec<Option<u64>>,
         session: &VortexSession,
     ) -> Self {
-        let dtype = first.dtype().clone();
+        let schema = Schema::from_dtype(first.dtype().clone());
         let concurrency = get_available_parallelism().unwrap_or(DEFAULT_CONCURRENCY);
 
         let total = 1 + remaining.len();
@@ -162,7 +165,7 @@ impl MultiLayoutDataSource {
         );
 
         Self {
-            dtype,
+            schema,
             session: session.clone(),
             children: children.into(),
             concurrency,
@@ -182,6 +185,7 @@ impl MultiLayoutDataSource {
         byte_sizes: Vec<Option<u64>>,
         session: &VortexSession,
     ) -> Self {
+        let schema = Schema::from_dtype(dtype);
         let concurrency = get_available_parallelism().unwrap_or(DEFAULT_CONCURRENCY);
 
         let mut sizes = byte_sizes;
@@ -195,7 +199,7 @@ impl MultiLayoutDataSource {
         );
 
         Self {
-            dtype,
+            schema,
             session: session.clone(),
             children: factories
                 .into_iter()
@@ -204,6 +208,26 @@ impl MultiLayoutDataSource {
                 .collect(),
             concurrency,
         }
+    }
+
+    /// Attaches a logical [`Schema`] carrying generic per-node metadata for this source.
+    ///
+    /// All child layouts are assumed to share this schema, matching the shared-[`DType`]
+    /// requirement of [`MultiLayoutDataSource`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `schema.dtype()` does not match this data source's dtype.
+    pub fn with_schema(mut self, schema: Schema) -> VortexResult<Self> {
+        vortex_ensure!(
+            schema.dtype() == self.schema.dtype(),
+            "schema dtype must match data source dtype {}, got {}",
+            self.schema.dtype(),
+            schema.dtype()
+        );
+        self.schema = schema;
+
+        Ok(self)
     }
 
     pub fn children(&self) -> &[MultiLayoutChild] {
@@ -223,7 +247,11 @@ impl MultiLayoutDataSource {
 #[async_trait]
 impl DataSource for MultiLayoutDataSource {
     fn dtype(&self) -> &DType {
-        &self.dtype
+        self.schema.dtype()
+    }
+
+    fn schema(&self) -> Cow<'_, Schema> {
+        Cow::Borrowed(&self.schema)
     }
 
     fn row_count(&self) -> Precision<u64> {
@@ -295,7 +323,7 @@ impl DataSource for MultiLayoutDataSource {
     }
 
     async fn scan(&self, scan_request: ScanRequest) -> VortexResult<DataSourceScanRef> {
-        let request = BoundScanRequest::try_new(scan_request, &self.dtype)?;
+        let request = BoundScanRequest::try_new(scan_request, self.schema.dtype())?;
         let dtype = request.projection.dtype().clone();
 
         let mut ready = VecDeque::new();
@@ -324,7 +352,7 @@ impl DataSource for MultiLayoutDataSource {
 
         Ok(Box::new(MultiLayoutScan {
             session: self.session.clone(),
-            source_dtype: self.dtype.clone(),
+            source_dtype: self.schema.dtype().clone(),
             dtype,
             request,
             row_limit,

@@ -25,6 +25,7 @@ pub(crate) struct Postscript {
     pub(crate) statistics: Option<PostscriptSegment>,
     pub(crate) footer: PostscriptSegment,
     pub(crate) metadata: Vec<PostscriptMetadata>,
+    pub(crate) schema: Option<PostscriptSegment>,
 }
 
 impl FlatBufferRoot for Postscript {}
@@ -67,6 +68,11 @@ impl Postscript {
             }
             Some(fbb.create_vector(metadata.as_slice()))
         };
+        let schema = self
+            .schema
+            .as_ref()
+            .map(|ps| ps.write_flatbuffer(fbb))
+            .transpose()?;
         Ok(fb::Postscript::create(
             fbb,
             &fb::PostscriptArgs {
@@ -75,6 +81,7 @@ impl Postscript {
                 statistics,
                 footer: Some(footer),
                 metadata,
+                schema,
             },
         ))
     }
@@ -127,6 +134,10 @@ impl ReadFlatBuffer for Postscript {
                     .ok_or_else(|| vortex_err!("Postscript missing footer segment"))?,
             )?,
             metadata,
+            schema: fb
+                .schema()
+                .map(|ps| PostscriptSegment::read_flatbuffer(&ps))
+                .transpose()?,
         })
     }
 }
@@ -337,6 +348,7 @@ mod tests {
             statistics: None,
             footer: segment(1),
             metadata,
+            schema: None,
         }
         .write_flatbuffer_bytes()
         .unwrap();
@@ -379,6 +391,7 @@ mod tests {
                     segment: segment(3),
                 },
             ],
+            schema: None,
         };
 
         let read_err = read_postscript_error(&postscript);
@@ -402,6 +415,7 @@ mod tests {
                 key: String::new(),
                 segment: segment(2),
             }],
+            schema: None,
         };
 
         let read_err = read_postscript_error(&postscript);
@@ -423,6 +437,7 @@ mod tests {
                 key,
                 segment: segment(2),
             }],
+            schema: None,
         };
 
         for err in [
@@ -448,6 +463,7 @@ mod tests {
                     segment: segment(2 + idx as u64),
                 })
                 .collect(),
+            schema: None,
         };
 
         for err in [

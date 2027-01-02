@@ -56,12 +56,24 @@ The postscript contains the locations of:
 3. a `statistics` segment containing file-level per-field statistics (e.g., minima and maxima of each field/column, for whole-file pruning)
 4. a `footer` segment containing a dictionary-encoded _segment map_, and other shared configuration such as compression and encryption schemes
 5. up to 16 user-defined `metadata` segments, each identified by a unique, non-empty UTF-8 key of at most 64 bytes
+6. an optional `schema` segment containing a dictionary-encoded `SchemaMeta` flatbuffer with
+   generic byte-valued metadata attached positionally to nodes of the `DType` tree
 
 The postscript carries a locator (offset, length, and alignment) for each metadata segment that is
 present; a file written without user metadata (and any file predating this feature) carries none.
 Readers do not load the opaque metadata values by default. Opt-in metadata reads resolve each
 locator separately, allowing values outside the initial file-tail read to be fetched without reading
 the intervening file contents.
+
+The `schema` segment is omitted when a file carries no per-node schema metadata, adding zero bytes
+for plain files. Keys are stored once in `SchemaMeta.keys` (up to 65,536 unique UTF-8 keys) and
+referenced by `uint16` index from each `MetaEntry`, while values are arbitrary `[ubyte]` payloads
+whose format and validation belong to the writer or consumer. Each `FieldMeta` node encodes its
+children via the `FieldMetaChildren` union as either `SparseChildren` (keyed by logical child index)
+or `DenseChildren` (positional `0..n`, with empty entries for gaps and trailing unannotated children
+omitted), choosing the smaller representation per level. Because `schema` is appended to
+`Postscript`, older readers ignore it while newer readers fetch it alongside the other postscript
+segments, covered by the initial tail read when it fits.
 
 :::{literalinclude} ../../vortex-file/flatbuffers/vortex-file/footer.fbs
 :start-after: [postscript]

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use flatbuffers::root;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Schema;
 use vortex_array::flatbuffers::FlatBuffer;
 use vortex_array::flatbuffers::ReadFlatBuffer;
 use vortex_buffer::ByteBuffer;
@@ -25,6 +26,13 @@ use crate::footer::FileStatistics;
 use crate::footer::SegmentSpec;
 use crate::footer::postscript::Postscript;
 use crate::footer::postscript::PostscriptSegment;
+use crate::footer::schema::read_schema_meta;
+
+#[derive(Clone)]
+pub(crate) enum ProvidedSchema {
+    DType(DType),
+    Schema(Schema),
+}
 
 /// Deserialize a footer from the end of a Vortex file or created from a
 /// [`crate::footer::FooterSerializer`].
@@ -40,8 +48,8 @@ pub struct FooterDeserializer {
     buffer: ByteBuffer,
     // The session to use for deserialization.
     session: VortexSession,
-    // The DType, if provided externally.
-    dtype: Option<DType>,
+    // Externally provided DType or Schema, if any.
+    provided_schema: Option<ProvidedSchema>,
 
     // Internal state that we accumulate
 
@@ -57,7 +65,7 @@ impl FooterDeserializer {
         Self {
             buffer: initial_read,
             session,
-            dtype: None,
+            provided_schema: None,
             file_size: None,
             postscript: None,
         }
@@ -67,13 +75,23 @@ impl FooterDeserializer {
     ///
     /// This is required for files written with [`VortexWriteOptions::exclude_dtype`](crate::VortexWriteOptions::exclude_dtype).
     pub fn with_dtype(mut self, dtype: DType) -> Self {
-        self.dtype = Some(dtype);
+        self.provided_schema = Some(ProvidedSchema::DType(dtype));
         self
     }
 
     /// Provide or clear the externally known file dtype.
     pub fn with_some_dtype(mut self, dtype: Option<DType>) -> Self {
-        self.dtype = dtype;
+        self.provided_schema = dtype.map(ProvidedSchema::DType);
+        self
+    }
+
+    /// Provide the file schema externally, implying its [`DType`].
+    ///
+    /// Both embedded `DType` and `Postscript.schema` segments are skipped without comparing them
+    /// against `schema`. By contrast, [`Self::with_dtype`] skips only the embedded `DType` and
+    /// still reads any embedded `Postscript.schema`.
+    pub fn with_schema(mut self, schema: Schema) -> Self {
+        self.provided_schema = Some(ProvidedSchema::Schema(schema));
         self
     }
 
@@ -114,9 +132,9 @@ impl FooterDeserializer {
                 .vortex_expect("Just set postscript")
         };
 
-        // If we haven't been provided a DType, we must read one from the file.
+        // If we haven't been provided a DType or Schema, we must read the DType from the file.
         let dtype_segment = self
-            .dtype
+            .provided_schema
             .is_none()
             .then(|| {
                 postscript.dtype.as_ref().ok_or_else(|| {
@@ -126,6 +144,10 @@ impl FooterDeserializer {
                 })
             })
             .transpose()?;
+        let schema_segment = postscript
+            .schema
+            .as_ref()
+            .filter(|_| !matches!(self.provided_schema, Some(ProvidedSchema::Schema(_))));
 
         // The other postscript segments are required, so now we figure out our the offset that
         // contains all the required segments.
@@ -147,6 +169,9 @@ impl FooterDeserializer {
         if let Some(dtype_segment) = &dtype_segment {
             read_more_offset = read_more_offset.min(dtype_segment.offset);
         }
+        if let Some(schema_segment) = &schema_segment {
+            read_more_offset = read_more_offset.min(schema_segment.offset);
+        }
         if let Some(stats_segment) = &postscript.statistics {
             read_more_offset = read_more_offset.min(stats_segment.offset);
         }
@@ -165,16 +190,44 @@ impl FooterDeserializer {
         }
 
         // Now we read our initial segments.
-        let dtype = dtype_segment
-            .map(|segment| self.parse_dtype(initial_offset, &self.buffer, segment))
-            .transpose()?
-            .unwrap_or_else(|| self.dtype.clone().vortex_expect("DType was provided"));
+        // Corrupt or mismatched schema metadata fails file open because callers may depend on it
+        // for column identity or policy metadata.
+        let schema = match &self.provided_schema {
+            Some(ProvidedSchema::Schema(schema)) => schema.clone(),
+            Some(ProvidedSchema::DType(dtype)) => {
+                let dtype = dtype.clone();
+                if let Some(segment) = schema_segment {
+                    self.parse_schema(initial_offset, &self.buffer, segment, dtype)?
+                } else {
+                    Schema::from_dtype(dtype)
+                }
+            }
+            None => {
+                let dtype = self.parse_dtype(
+                    initial_offset,
+                    &self.buffer,
+                    dtype_segment.vortex_expect("dtype segment required when none provided"),
+                )?;
+                if let Some(segment) = schema_segment {
+                    self.parse_schema(initial_offset, &self.buffer, segment, dtype)?
+                } else {
+                    Schema::from_dtype(dtype)
+                }
+            }
+        };
+        let schema_segment_bytes = schema_segment.map_or(0, |segment| segment.length as usize);
         // File statistics are optional, so ones that can't be read are dropped rather than
         // failing the open.
         let file_stats = postscript.statistics.as_ref().and_then(|segment| {
-            self.parse_file_statistics(initial_offset, &self.buffer, segment, &dtype, &self.session)
-                .inspect_err(|error| tracing::warn!(%error, "ignoring unreadable file statistics"))
-                .ok()
+            self.parse_file_statistics(
+                initial_offset,
+                &self.buffer,
+                segment,
+                schema.dtype(),
+                &self.session,
+            )
+            .inspect_err(|error| tracing::warn!(%error, "ignoring unreadable file statistics"))
+            .ok()
         });
         let metadata = postscript
             .metadata
@@ -217,7 +270,8 @@ impl FooterDeserializer {
             initial_offset,
             &self.buffer,
             postscript,
-            dtype,
+            schema,
+            schema_segment_bytes,
             file_stats,
             metadata,
         )?))
@@ -284,6 +338,20 @@ impl FooterDeserializer {
         DType::from_flatbuffer(sliced_buffer, &self.session)
     }
 
+    /// Parse the [`Schema`] metadata from the initial read buffer.
+    fn parse_schema(
+        &self,
+        initial_offset: u64,
+        initial_read: &[u8],
+        segment: &PostscriptSegment,
+        dtype: DType,
+    ) -> VortexResult<Schema> {
+        let sliced_buffer = checked_segment_slice(initial_read, initial_offset, segment)?;
+        let fb = root::<crate::flatbuffers::footer::SchemaMeta>(sliced_buffer)?;
+        let root_meta = read_schema_meta(&fb, Some(&dtype), sliced_buffer.len())?;
+        Schema::try_new(dtype, Some(root_meta))
+    }
+
     /// Parse the [`FileStatistics`] from the initial read buffer.
     fn parse_file_statistics(
         &self,
@@ -300,12 +368,14 @@ impl FooterDeserializer {
     }
 
     /// Parse the rest of the footer from the initial read.
+    #[expect(clippy::too_many_arguments, reason = "internal footer assembly helper")]
     fn parse_footer(
         &self,
         initial_offset: u64,
         initial_read: &[u8],
         postscript: &Postscript,
-        dtype: DType,
+        schema: Schema,
+        schema_segment_bytes: usize,
         file_stats: Option<FileStatistics>,
         metadata: Arc<[(String, SegmentSpec)]>,
     ) -> VortexResult<Footer> {
@@ -322,7 +392,8 @@ impl FooterDeserializer {
         Footer::from_flatbuffer(
             footer_bytes,
             layout_bytes,
-            dtype,
+            schema,
+            schema_segment_bytes,
             file_stats,
             metadata,
             &self.session,
@@ -420,6 +491,7 @@ mod tests {
             statistics: None,
             footer: footer_segment,
             metadata: Vec::new(),
+            schema: None,
         };
         let buffer = eof_buffer(&postscript)?;
         let file_size = buffer.len() as u64;
@@ -440,6 +512,7 @@ mod tests {
             statistics: None,
             footer: segment(1, 1),
             metadata: Vec::new(),
+            schema: None,
         };
         let buffer = eof_buffer(&postscript)?;
         let declared_size = buffer.len() as u64 - 1;

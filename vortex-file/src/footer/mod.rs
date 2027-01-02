@@ -12,6 +12,7 @@ mod field_sizes;
 mod file_layout;
 mod file_statistics;
 mod postscript;
+mod schema;
 mod segment;
 
 use std::sync::Arc;
@@ -24,13 +25,16 @@ pub use field_sizes::CompressedFieldSizes;
 pub use file_statistics::FileStatistics;
 use flatbuffers::root;
 use itertools::Itertools;
+pub(crate) use schema::validate_schema_meta;
 pub use segment::*;
 use vortex_array::ArrayId;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Schema;
 use vortex_array::flatbuffers::FlatBuffer;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_io::segments::SegmentLocation;
 use vortex_layout::LayoutId;
@@ -59,6 +63,8 @@ pub(crate) type MetadataSegments = Arc<[(String, SegmentSpec)]>;
 #[derive(Debug, Clone)]
 pub struct Footer {
     root_layout: LayoutRef,
+    // Boxed behind `Arc` so `Footer` stays below `DeserializeStep`'s large-enum-variant threshold.
+    schema: Arc<Schema>,
     segments: Arc<[SegmentSpec]>,
     statistics: Option<FileStatistics>,
     metadata: Arc<[(String, SegmentSpec)]>,
@@ -84,8 +90,10 @@ impl Footer {
         statistics: Option<FileStatistics>,
         array_read_ctx: ReadContext,
     ) -> Self {
+        let schema = Arc::new(Schema::from_dtype(root_layout.dtype().clone()));
         Self {
             root_layout,
+            schema,
             segments_with_metadata: Arc::clone(&segments),
             segments_end: segments_end(&segments),
             segments,
@@ -98,9 +106,18 @@ impl Footer {
 
     /// Clones this [`Footer`] with a replacement `root_layout`, clearing file-level statistics
     /// because the virtual schema may differ from the original footer statistics.
+    ///
+    /// The existing [`Schema`] is preserved when `root_layout.dtype()` matches [`Self::dtype`],
+    /// and otherwise reset via [`Schema::from_dtype`].
     pub fn with_root_layout(&self, root_layout: LayoutRef) -> Self {
+        let schema = if root_layout.dtype() == self.schema.dtype() {
+            Arc::clone(&self.schema)
+        } else {
+            Arc::new(Schema::from_dtype(root_layout.dtype().clone()))
+        };
         Self {
             root_layout,
+            schema,
             segments: Arc::clone(&self.segments),
             segments_with_metadata: Arc::clone(&self.segments_with_metadata),
             segments_end: self.segments_end,
@@ -109,6 +126,26 @@ impl Footer {
             array_read_ctx: self.array_read_ctx.clone(),
             approx_byte_size: self.approx_byte_size,
         }
+    }
+
+    /// Replaces this footer's [`Schema`] and clears [`Self::approx_byte_size`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `schema.dtype()` does not match [`Self::dtype`].
+    pub(crate) fn with_schema(mut self, schema: Schema) -> VortexResult<Self> {
+        vortex_ensure!(
+            schema.dtype() == self.dtype(),
+            "footer schema dtype must match layout dtype {}, got {}",
+            self.dtype(),
+            schema.dtype()
+        );
+
+        self.schema = Arc::new(schema);
+        // The replacement schema may differ in size from the serialized segment.
+        self.approx_byte_size = None;
+
+        Ok(self)
     }
 
     pub(crate) fn with_approx_byte_size(mut self, approx_byte_size: usize) -> Self {
@@ -120,7 +157,8 @@ impl Footer {
     pub(crate) fn from_flatbuffer(
         footer_bytes: &[u8],
         layout_bytes: FlatBuffer,
-        dtype: DType,
+        schema: Schema,
+        schema_segment_bytes: usize,
         statistics: Option<FileStatistics>,
         metadata: Arc<[(String, SegmentSpec)]>,
         session: &VortexSession,
@@ -129,7 +167,8 @@ impl Footer {
             .iter()
             .map(|(key, _segment)| key.len() + size_of::<SegmentSpec>())
             .sum();
-        let approx_byte_size = footer_bytes.len() + layout_bytes.len() + metadata_bytes;
+        let approx_byte_size =
+            footer_bytes.len() + layout_bytes.len() + schema_segment_bytes + metadata_bytes;
         let fb_footer = root::<fb::Footer>(footer_bytes)?;
 
         // Create a LayoutContext from the registry.
@@ -154,7 +193,7 @@ impl Footer {
 
         let root_layout = layout_from_flatbuffer_with_options(
             layout_bytes,
-            &dtype,
+            schema.dtype(),
             &layout_read_ctx,
             &array_read_ctx,
             session,
@@ -175,8 +214,16 @@ impl Footer {
 
         let segments_with_metadata = segments_with_metadata(&segments, &metadata);
 
+        vortex_ensure!(
+            schema.dtype() == root_layout.dtype(),
+            "footer schema dtype must match layout dtype {}, got {}",
+            root_layout.dtype(),
+            schema.dtype()
+        );
+
         Ok(Self {
             root_layout,
+            schema: Arc::new(schema),
             segments_end: segments_end(&segments_with_metadata),
             segments_with_metadata,
             segments,
@@ -190,6 +237,12 @@ impl Footer {
     /// Returns the root [`LayoutRef`] of the file.
     pub fn layout(&self) -> &LayoutRef {
         &self.root_layout
+    }
+
+    /// Returns the logical [`Schema`] of the file, including generic per-node metadata when
+    /// present.
+    pub fn schema(&self) -> &Schema {
+        &self.schema
     }
 
     /// Returns the segment map of the file.
