@@ -26,7 +26,7 @@ mod access_plan;
 mod cache;
 mod format;
 pub mod metrics;
-mod opener;
+pub(crate) mod opener;
 mod pruning;
 pub mod reader;
 mod sink;

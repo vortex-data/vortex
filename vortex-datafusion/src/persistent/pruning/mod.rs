@@ -44,7 +44,7 @@ use tokio::sync::OnceCell;
 /// Each file retains its own update watcher and statistics.
 /// Runtime filters must refine during execution; resetting them requires a new predicate epoch.
 #[derive(Default)]
-pub(super) struct FilePruningCache {
+pub(crate) struct FilePruningCache {
     kind: OnceLock<CacheKind>,
     predicate: OnceLock<CompiledPredicate>,
     dynamic_predicate: RwLock<Option<Arc<VersionedPredicate>>>,

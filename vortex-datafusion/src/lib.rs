@@ -114,6 +114,7 @@ use vortex::expr::stats::Precision;
 pub mod convert;
 mod persistent;
 mod row_index;
+mod top_k;
 pub mod v2;
 
 #[cfg(test)]
@@ -121,6 +122,7 @@ mod tests;
 
 pub use persistent::*;
 pub use row_index::row_index;
+pub use top_k::VortexTopKLateMaterializationExec;
 
 /// Internal entry points for benchmarks, not a stable API.
 #[doc(hidden)]
