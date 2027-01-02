@@ -317,19 +317,24 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
         let ffi_schema =
             unsafe { FFI_ArrowSchema::from_raw(arrow_schema_addr as *mut FFI_ArrowSchema) };
         let arrow_schema = Arc::new(Schema::try_from(&ffi_schema)?);
-        let write_schema = session.arrow().from_arrow_schema(arrow_schema.as_ref())?;
+        let schema = session
+            .arrow()
+            .from_arrow_schema_with_meta(arrow_schema.as_ref())?;
+        let write_dtype = schema.dtype().clone();
 
         let file_path: String = uri.try_to_string(env)?;
         let properties: HashMap<String, String> = extract_properties(env, &options)?;
         let metadata = extract_metadata(env, &metadata)?;
         let resolved = resolve_store(&file_path, &properties)?;
-        let write_options =
-            session_write_options(session, compact).with_metadata_segments(metadata);
+        let write_options = session_write_options(session, compact)
+            .with_schema(schema)
+            .with_metadata_segments(metadata);
         // The same checks run inside `write`, but only once the write task is under way, where
         // they would surface as an opaque send failure on the first batch. Creating the file
         // also truncates any existing one, so reject the schema before opening it.
         write_options.validate_metadata()?;
-        write_options.validate_dtype(&write_schema)?;
+        write_options.validate_dtype(&write_dtype)?;
+        write_options.validate_schema(&write_dtype)?;
 
         let writer = match resolved {
             ResolvedStore::Path(path) => {
@@ -339,7 +344,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
                     }
                     Ok::<_, VortexError>(File::create(path).await?)
                 })?;
-                NativeWriter::start(session, arrow_schema, write_schema, write_options, file)
+                NativeWriter::start(session, arrow_schema, write_dtype, write_options, file)
             }
             ResolvedStore::ObjectStore(store, path) => {
                 let object_write =
@@ -347,7 +352,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
                 NativeWriter::start(
                     session,
                     arrow_schema,
-                    write_schema,
+                    write_dtype,
                     write_options,
                     object_write,
                 )
@@ -387,21 +392,26 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
         let ffi_schema =
             unsafe { FFI_ArrowSchema::from_raw(arrow_schema_addr as *mut FFI_ArrowSchema) };
         let arrow_schema = Arc::new(Schema::try_from(&ffi_schema)?);
-        let write_schema = session.arrow().from_arrow_schema(arrow_schema.as_ref())?;
+        let schema = session
+            .arrow()
+            .from_arrow_schema_with_meta(arrow_schema.as_ref())?;
+        let write_dtype = schema.dtype().clone();
 
         let metadata = extract_metadata(env, &metadata)?;
         let vm = env.get_java_vm()?;
         let writable = Arc::new(env.new_global_ref(&writable)?);
-        let write_options =
-            session_write_options(session, compact).with_metadata_segments(metadata);
+        let write_options = session_write_options(session, compact)
+            .with_schema(schema)
+            .with_metadata_segments(metadata);
         // See the note in `create`: validate before the write task can start.
         write_options.validate_metadata()?;
-        write_options.validate_dtype(&write_schema)?;
+        write_options.validate_dtype(&write_dtype)?;
+        write_options.validate_schema(&write_dtype)?;
 
         let writer = NativeWriter::start(
             session,
             arrow_schema,
-            write_schema,
+            write_dtype,
             write_options,
             JavaWrite::new(vm, writable),
         );

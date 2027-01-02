@@ -209,7 +209,9 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_arrowSchema(
         }
         let session = unsafe { session_ref(session_ptr) }?;
         let ds = unsafe { NativeDataSource::from_ptr(pointer) }?;
-        let arrow_schema = session.arrow().to_arrow_schema(ds.inner.dtype())?;
+        let arrow_schema = session
+            .arrow()
+            .to_arrow_schema_with_meta(ds.inner.schema().as_ref())?;
         let ffi_schema = FFI_ArrowSchema::try_from(&arrow_schema)?;
         unsafe {
             ptr::write(schema_addr as *mut FFI_ArrowSchema, ffi_schema);

@@ -1111,4 +1111,81 @@ public final class JNIWriterTest {
             }
         }
     }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSchemaMetadataRoundTrip(boolean toStream) throws IOException {
+        final class Sink extends ByteArrayOutputStream implements NativeWritable {}
+
+        Path outputPath = tempDir.resolve(
+                toStream ? "test_schema_metadata_stream.vortex" : "test_schema_metadata.vortex");
+        String writePath = outputPath.toAbsolutePath().toUri().toString();
+        BufferAllocator allocator = ArrowAllocation.rootAllocator();
+        Sink sink = new Sink();
+
+        Field idField = new Field(
+                "id",
+                new FieldType(
+                        false,
+                        new ArrowType.Int(32, true),
+                        null,
+                        Map.of("PARQUET:field_id", "1", "doc", "primary")),
+                null);
+        Field nestedX = new Field(
+                "x",
+                new FieldType(true, new ArrowType.Int(32, true), null, Map.of("PARQUET:field_id", "3")),
+                null);
+        Field nestedField = new Field(
+                "nested",
+                new FieldType(false, ArrowType.Struct.INSTANCE, null, Map.of("PARQUET:field_id", "2")),
+                List.of(nestedX));
+        Field listElem = new Field(
+                "item",
+                new FieldType(true, new ArrowType.Int(32, true), null, Map.of("PARQUET:field_id", "5")),
+                null);
+        Field tagsField = new Field(
+                "tags",
+                new FieldType(true, ArrowType.List.INSTANCE, null, Map.of("PARQUET:field_id", "4")),
+                List.of(listElem));
+        Field mapKey = new Field(
+                "key",
+                new FieldType(false, new ArrowType.Int(32, true), null, Map.of("PARQUET:field_id", "7")),
+                null);
+        Field mapVal = new Field(
+                "value",
+                new FieldType(true, new ArrowType.Int(32, true), null, Map.of("PARQUET:field_id", "8")),
+                null);
+        Field mapEntries = new Field(
+                "entries",
+                FieldType.notNullable(ArrowType.Struct.INSTANCE),
+                List.of(mapKey, mapVal));
+        Field mapField = new Field(
+                "props",
+                new FieldType(true, new ArrowType.Map(false), null, Map.of("PARQUET:field_id", "6")),
+                List.of(mapEntries));
+        Schema schema = new Schema(
+                List.of(idField, nestedField, tagsField, mapField),
+                Map.of("iceberg.schema.id", "7"));
+
+        Session session = Session.create();
+        VortexWriter.Builder builder = toStream
+                ? VortexWriter.builder(session, sink, schema, allocator)
+                : VortexWriter.builder(session, writePath, schema, allocator);
+        try (VortexWriter writer = builder.build();
+                VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+            root.allocateNew();
+            root.setRowCount(0);
+            writer.writeBatch(root, allocator);
+            writer.finish();
+        }
+
+        if (toStream) {
+            Files.write(outputPath, sink.toByteArray());
+        }
+
+        try (DataSource source = DataSource.open(session, writePath)) {
+            Schema roundTripped = source.arrowSchema(allocator);
+            assertEquals(schema, roundTripped);
+        }
+    }
 }

@@ -151,7 +151,10 @@ public final class DataSource implements AutoCloseable {
         return new DataSource(session, pointer);
     }
 
-    /** Arrow schema of the data source (and of scans produced from it). */
+    /**
+     * Arrow schema of the data source, including schema and field metadata. Unlike this method,
+     * {@link Scan#arrowSchema(BufferAllocator)} currently exports only the logical dtype.
+     */
     public synchronized Schema arrowSchema(BufferAllocator allocator) {
         if (closed) {
             throw new IllegalStateException("data source is closed");
