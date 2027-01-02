@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::iter;
 use std::sync::Arc;
 
 use itertools::Itertools as _;
 use num_traits::AsPrimitive;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -60,7 +60,12 @@ impl TakeExecute for VarBinView {
             .validity()?
             .execute_mask(indices.as_ref().len(), ctx)?;
         let views_buffer = match_each_integer_ptype!(indices.ptype(), |I| {
-            take_views(array.views(), indices.as_slice::<I>(), &indices_mask)
+            take_views(
+                array.views(),
+                indices.as_slice::<I>(),
+                &indices_mask,
+                ctx.allocator(),
+            )
         });
 
         // SAFETY: taking all components at same indices maintains invariants
@@ -91,6 +96,7 @@ fn take_contiguous_ranges(
     };
     let source = array.views();
     let output_len = indices_ref.len();
+    let allocator = ctx.allocator();
     let views = match lengths {
         Columnar::Constant(lengths) => {
             let length = constant_unsigned_usize(&lengths);
@@ -100,6 +106,7 @@ fn take_contiguous_ranges(
                     starts.as_slice::<S>(),
                     length,
                     output_len,
+                    allocator,
                 )?
             })
         }
@@ -112,6 +119,7 @@ fn take_contiguous_ranges(
                         starts.as_slice::<S>(),
                         lengths.as_slice::<L>(),
                         output_len,
+                        allocator,
                     )?
                 })
             })
@@ -138,20 +146,22 @@ fn take_views<I: AsPrimitive<usize>>(
     views_ref: &[BinaryView],
     indices: &[I],
     mask: &Mask,
+    allocator: &BufferAllocatorRef,
 ) -> Buffer<BinaryView> {
     // NOTE(ngates): this deref is not actually trivial, so we run it once.
     // We do not use iter_bools directly, since the resulting dyn iterator cannot
     // implement TrustedLen.
     match mask.bit_buffer() {
         AllOr::All => {
-            Buffer::<BinaryView>::from_trusted_len_iter(indices.iter().map(|i| views_ref[i.as_()]))
+            let mut views =
+                BufferMut::<BinaryView>::with_capacity_in(indices.len(), allocator.clone());
+            views.extend_trusted(indices.iter().map(|i| views_ref[i.as_()]));
+            views.freeze()
         }
-        AllOr::None => Buffer::<BinaryView>::from_trusted_len_iter(iter::repeat_n(
-            BinaryView::default(),
-            indices.len(),
-        )),
+        AllOr::None => Buffer::full_in(BinaryView::default(), indices.len(), allocator.clone()),
         AllOr::Some(buffer) => {
-            let mut views = BufferMut::full(BinaryView::default(), indices.len());
+            let mut views =
+                BufferMut::full_in(BinaryView::default(), indices.len(), allocator.clone());
             let output = views.as_mut_slice();
             buffer.for_each_set_index(|i| output[i] = views_ref[indices[i].as_()]);
             views.freeze()
@@ -164,6 +174,7 @@ fn gather_view_slices_constant_length<S>(
     starts: &[S],
     length: usize,
     output_len: usize,
+    allocator: &BufferAllocatorRef,
 ) -> VortexResult<Buffer<BinaryView>>
 where
     S: UnsignedPType,
@@ -178,7 +189,7 @@ where
         "PiecewiseSequenceArray expanded length does not match declared length",
     );
 
-    let mut views = BufferMut::<BinaryView>::with_capacity(output_len);
+    let mut views = BufferMut::<BinaryView>::with_capacity_in(output_len, allocator.clone());
     let spare = &mut views.spare_capacity_mut()[..output_len];
     let mut cursor = 0usize;
     for &start in starts {
@@ -202,12 +213,13 @@ fn gather_view_slices<S, L>(
     starts: &[S],
     lengths: &[L],
     output_len: usize,
+    allocator: &BufferAllocatorRef,
 ) -> VortexResult<Buffer<BinaryView>>
 where
     S: UnsignedPType,
     L: UnsignedPType,
 {
-    let mut views = BufferMut::<BinaryView>::with_capacity(output_len);
+    let mut views = BufferMut::<BinaryView>::with_capacity_in(output_len, allocator.clone());
     let spare = &mut views.spare_capacity_mut()[..output_len];
     let mut cursor = 0usize;
     for (&start, &length) in starts.iter().zip_eq(lengths) {
@@ -230,6 +242,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
+    use std::sync::atomic::Ordering;
 
     use rstest::rstest;
     use vortex_buffer::BitBuffer;
@@ -239,6 +252,8 @@ mod tests {
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::ChunkedArray;
+    use crate::arrays::PiecewiseSequenceArray;
     use crate::arrays::VarBinView;
     use crate::arrays::VarBinViewArray;
     use crate::arrays::dict::TakeExecute;
@@ -246,6 +261,8 @@ mod tests {
     use crate::compute::conformance::take::test_take_conformance;
     use crate::dtype::DType;
     use crate::dtype::Nullability::NonNullable;
+    use crate::memory::MemorySessionExt;
+    use crate::memory::test_allocator::counting_allocator;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -331,5 +348,111 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let err = <VarBinView as TakeExecute>::take(arr.as_view(), &indices, &mut ctx).unwrap_err();
         assert!(err.to_string().contains("Invalid indices dtype"), "{err}");
+    }
+
+    #[test]
+    fn take_and_chunked_canonicalize_use_ctx_allocator() -> VortexResult<()> {
+        let arr = VarBinViewArray::from_iter(
+            ["alpha", "beta", "gamma", "delta"].map(Some),
+            DType::Utf8(NonNullable),
+        );
+
+        // Non-null indices take.
+        let (allocator, allocs) = counting_allocator();
+        let session = VortexSession::empty().with_allocator(allocator);
+        let mut ctx = session.create_execution_ctx();
+        let indices = buffer![3u32, 1, 0, 2].into_array();
+        let taken = <VarBinView as TakeExecute>::take(arr.as_view(), &indices, &mut ctx)?;
+        assert!(taken.is_some());
+        assert!(
+            allocs.load(Ordering::Relaxed) > 0,
+            "expected VarBinView::take (all-valid) to allocate via ctx.allocator()"
+        );
+
+        // Nullable indices take.
+        let (allocator, allocs) = counting_allocator();
+        let session = VortexSession::empty().with_allocator(allocator);
+        let mut ctx = session.create_execution_ctx();
+        let nullable_indices = PrimitiveArray::new(
+            buffer![0u32, 999, 2],
+            Validity::from(BitBuffer::from(vec![true, false, true])),
+        )
+        .into_array();
+        let taken = <VarBinView as TakeExecute>::take(arr.as_view(), &nullable_indices, &mut ctx)?;
+        assert!(taken.is_some());
+        assert!(
+            allocs.load(Ordering::Relaxed) > 0,
+            "expected VarBinView::take (nullable) to allocate via ctx.allocator()"
+        );
+
+        // All-null indices take.
+        let (allocator, allocs) = counting_allocator();
+        let session = VortexSession::empty().with_allocator(allocator);
+        let mut ctx = session.create_execution_ctx();
+        let all_null_indices =
+            PrimitiveArray::new(buffer![0u32, 1], Validity::AllInvalid).into_array();
+        let taken = <VarBinView as TakeExecute>::take(arr.as_view(), &all_null_indices, &mut ctx)?;
+        assert!(taken.is_some());
+        assert!(
+            allocs.load(Ordering::Relaxed) > 0,
+            "expected VarBinView::take (all-null) to allocate via ctx.allocator()"
+        );
+
+        // Chunked VarBinView canonicalization.
+        let (allocator, allocs) = counting_allocator();
+        let session = VortexSession::empty().with_allocator(allocator);
+        let mut ctx = session.create_execution_ctx();
+        let chunked = ChunkedArray::try_new(
+            vec![arr.clone().into_array(), arr.into_array()],
+            DType::Utf8(NonNullable),
+        )?;
+        let canonical = chunked.into_array().execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(canonical.len(), 8);
+        assert!(
+            allocs.load(Ordering::Relaxed) > 0,
+            "expected Chunked<VarBinView> canonicalization to allocate via ctx.allocator()"
+        );
+
+        // PiecewiseSequence contiguous ranges (constant length).
+        let (allocator, allocs) = counting_allocator();
+        let session = VortexSession::empty().with_allocator(allocator);
+        let mut ctx = session.create_execution_ctx();
+        let arr2 = VarBinViewArray::from_iter(
+            ["a", "b", "c", "d", "e", "f"].map(Some),
+            DType::Utf8(NonNullable),
+        );
+        let const_len_seq = PiecewiseSequenceArray::try_new(
+            buffer![0u32, 3].into_array(),
+            crate::arrays::ConstantArray::new(2u32, 2).into_array(),
+            crate::arrays::ConstantArray::new(1u32, 2).into_array(),
+            4,
+        )?
+        .into_array();
+        let taken = <VarBinView as TakeExecute>::take(arr2.as_view(), &const_len_seq, &mut ctx)?;
+        assert!(taken.is_some());
+        assert!(
+            allocs.load(Ordering::Relaxed) > 0,
+            "expected VarBinView::take (PiecewiseSequence constant length) to allocate via ctx.allocator()"
+        );
+
+        // PiecewiseSequence contiguous ranges (variable length).
+        let (allocator, allocs) = counting_allocator();
+        let session = VortexSession::empty().with_allocator(allocator);
+        let mut ctx = session.create_execution_ctx();
+        let var_len_seq = PiecewiseSequenceArray::try_new(
+            buffer![0u32, 3].into_array(),
+            buffer![2u32, 3].into_array(),
+            crate::arrays::ConstantArray::new(1u32, 2).into_array(),
+            5,
+        )?
+        .into_array();
+        let taken = <VarBinView as TakeExecute>::take(arr2.as_view(), &var_len_seq, &mut ctx)?;
+        assert!(taken.is_some());
+        assert!(
+            allocs.load(Ordering::Relaxed) > 0,
+            "expected VarBinView::take (PiecewiseSequence variable length) to allocate via ctx.allocator()"
+        );
+
+        Ok(())
     }
 }

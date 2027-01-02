@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::TypeId;
 use std::arch::x86_64::__m128i;
 use std::arch::x86_64::__m256;
 use std::arch::x86_64::__m256i;
@@ -49,8 +50,7 @@ pub(super) fn take<I: AsPrimitive<usize>>(
         return None;
     }
 
-    let size = size_of::<I>();
-    if size == size_of::<u16>() {
+    if TypeId::of::<I>() == TypeId::of::<u16>() {
         // SAFETY: if no validity is provided, caller has verified the indices
         // are in bounds of "bits". If validity is provided, we clamp every
         // index so it never produces an out of bound reads and panic if any
@@ -69,8 +69,10 @@ pub(super) fn take<I: AsPrimitive<usize>>(
             return Some(avx2.vectorize(|| take_group(bits, indices, validity, group)));
         }
     }
-    if size == size_of::<u32>() {
-        // SAFETY: see u16 case above
+    if TypeId::of::<I>() == TypeId::of::<u32>() || TypeId::of::<I>() == TypeId::of::<i32>() {
+        // SAFETY: `I` is `u32` or `i32`, both of which have size 4, alignment 4, and no invalid
+        // bit patterns. Because `bits.len() < (1 << 31) - 8`, any negative `i32` bit pattern
+        // reinterpreted as `u32` is `>= 2^31 > max_index` and triggers the unsigned bounds check.
         let indices = unsafe { from_raw_parts(indices.as_ptr().cast::<u32>(), indices.len()) };
         let indices_ptr: *const u32 = indices.as_ptr();
         unsafe {
